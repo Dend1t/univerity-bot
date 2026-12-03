@@ -1,29 +1,39 @@
 package main
 
 import (
-	"encoding/json"
-	"html/template"
-	"strings"
+	"fmt"
+	"html"
+	"time"
+
+	"github.com/go-telegram/bot/models"
 )
 
-// ---------------------------------------------------------------- состояние (chat_data ≤ 1024 байт)
+const (
+	btnNewHW   = "Новое ДЗ"
+	btnMyHW    = "Мои ДЗ"
+	btnHW      = "Домашние задания"
+	btnStats   = "Статистика"
+	btnProfile = "Профиль"
+	btnHelp    = "Помощь"
+	btnLogout  = "Выйти"
+)
 
-type wState struct {
-	Done  []int          `json:"d,omitempty"`
-	Stats map[int][2]int `json:"s,omitempty"`
-	Note  string         `json:"n,omitempty"`
-}
+const pageSize = 8
 
-func encodeState(st wState) string {
-	b, err := json.Marshal(st)
-	if err == nil && len(b) <= 1024 {
-		return string(b)
+const (
+	ctxAll    = 0
+	ctxUndone = 1
+	ctxDash   = 2
+)
+
+func esc(s string) string { return html.EscapeString(s) }
+
+func trunc(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
 	}
-	b, _ = json.Marshal(wState{Note: st.Note})
-	if len(b) > 1024 {
-		return "{}"
-	}
-	return string(b)
+	return string(r[:n]) + "..."
 }
 
 func pct(done, total int) int {
@@ -33,137 +43,131 @@ func pct(done, total int) int {
 	return done * 100 / total
 }
 
-// ---------------------------------------------------------------- данные шаблонов
-
-type boardItem struct {
-	ID            int
-	Subject, Meta string
-	Text          string
-	Mine          bool
+func dueLabel(h Homework, loc *time.Location) string {
+	if h.DueAt.IsZero() {
+		return "без срока"
+	}
+	t := h.DueAt.In(loc)
+	if t.Before(time.Now()) {
+		return "просрочено (" + t.Format("02.01 15:04") + ")"
+	}
+	return "до " + t.Format("02.01 15:04")
 }
 
-type dashItem struct {
-	ID            int
-	Subject, Meta string
-	Text          string
-	Done, Total   int
-	Pct           int
+func hwCard(h Homework, done bool, loc *time.Location) string {
+	mark := ""
+	if done {
+		mark = "\n\n<b>Выполнено</b>"
+	}
+	return fmt.Sprintf("<b>%s</b> · ДЗ #%d\n<i>%s</i>\n\n%s\n\nСоздано: %s\nСрок: %s%s",
+		esc(h.Subject), h.ID, esc(h.Audience()), esc(h.Text),
+		h.CreatedAt.In(loc).Format("02.01.2006 15:04"), esc(dueLabel(h, loc)), mark)
 }
 
-type statRow struct {
-	Name        string
-	Done, Total int
-	Pct         int
+func kb(rows ...[]models.KeyboardButton) *models.ReplyKeyboardMarkup {
+	return &models.ReplyKeyboardMarkup{Keyboard: rows, ResizeKeyboard: true, IsPersistent: true}
 }
 
-type profileView struct{ Title, Name, Line1, Line2 string }
-
-// ---------------------------------------------------------------- общий каркас
-
-const widgetCSS = `body{margin:0;padding:2px;font:14px/1.4 -apple-system,system-ui,sans-serif;color:var(--tg-theme-text-color,#111)}
-.h{font-weight:600;margin-bottom:6px}
-.c{border:1px solid rgba(128,128,128,.35);border-radius:10px;padding:8px;margin-bottom:8px}
-.s{font-weight:600}
-.m{opacity:.6;font-size:12px;margin:2px 0 4px}
-.t{white-space:pre-wrap}
-.ok{opacity:.5}
-.ok .t{text-decoration:line-through}
-.gone{display:none}
-.bar{height:6px;border-radius:3px;background:rgba(128,128,128,.25);overflow:hidden;margin:4px 0}
-.fill{height:6px;background:#3a86ff;width:0}
-button{margin:6px 6px 0 0;padding:5px 10px;border-radius:8px;border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit;font:inherit}
-#e{color:#d33;font-size:12px}`
-
-const widgetJS = `var W=window.TelegramWidget;
-function el(i){return document.getElementById(i)}
-function err(t){var e=el('e');if(e)e.textContent=t||''}
-function jget(s){try{return JSON.parse(s||'{}')}catch(e){return {}}}
-function req(d){return W.request(d).then(function(r){return (r&&(r.result!==undefined?r.result:r.data))||''})}
-function boot(f){if(W){W.onEvent('chatDataChanged',function(){f(W.chatData)});f(W.chatData);W.ready()}}`
-
-func newTpl(body string) *template.Template {
-	return template.Must(template.New("w").Parse(
-		`<!doctype html><meta charset="utf-8"><style>` + widgetCSS + `</style>` + body))
+func kbFor(u User) models.ReplyMarkup {
+	switch u.Role {
+	case RoleTeacher:
+		return kb(
+			[]models.KeyboardButton{{Text: btnNewHW}, {Text: btnMyHW}},
+			[]models.KeyboardButton{{Text: btnStats}, {Text: btnProfile}},
+			[]models.KeyboardButton{{Text: btnHelp}, {Text: btnLogout}},
+		)
+	case RoleHeadman:
+		return kb(
+			[]models.KeyboardButton{{Text: btnHW}, {Text: btnNewHW}},
+			[]models.KeyboardButton{{Text: btnMyHW}, {Text: btnStats}},
+			[]models.KeyboardButton{{Text: btnProfile}, {Text: btnLogout}},
+		)
+	case RoleStudent:
+		return kb(
+			[]models.KeyboardButton{{Text: btnHW}},
+			[]models.KeyboardButton{{Text: btnStats}, {Text: btnProfile}},
+			[]models.KeyboardButton{{Text: btnHelp}, {Text: btnLogout}},
+		)
+	}
+	return &models.ReplyKeyboardRemove{RemoveKeyboard: true}
 }
 
-func render(t *template.Template, data any) (string, error) {
-	var sb strings.Builder
-	err := t.Execute(&sb, data)
-	return sb.String(), err
+func programKB(stopText string) *models.InlineKeyboardMarkup {
+	var rows [][]models.InlineKeyboardButton
+	var row []models.InlineKeyboardButton
+	for i, p := range programs {
+		row = append(row, models.InlineKeyboardButton{Text: p.Title, CallbackData: "prog:" + p.Code})
+		if len(row) == 3 || i == len(programs)-1 {
+			rows = append(rows, row)
+			row = nil
+		}
+	}
+	if stopText != "" {
+		rows = append(rows, []models.InlineKeyboardButton{{Text: stopText, CallbackData: "aud:stop"}})
+	}
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
-// ---------------------------------------------------------------- 1. борд ДЗ
-
-var tplBoard = newTpl(`<div class="h" id="hd"></div><div class="bar"><div class="fill" id="pf"></div></div>
-<div id="l">{{range .Items}}<div class="c" id="c{{.ID}}"><div class="s">{{.Subject}}</div><div class="m">{{.Meta}}</div><div class="t">{{.Text}}</div>
-<button id="b{{.ID}}" onclick="hit({{.ID}})">✔ Выполнено</button>{{if .Mine}}<button id="x{{.ID}}" onclick="del({{.ID}})">🗑 Удалить</button>{{end}}</div>
-{{end}}</div>{{if .CanAdd}}<button onclick="add()">➕ Добавить ДЗ</button>{{end}}<div id="e"></div>
-<script>` + widgetJS + `
-var IDS=[{{range .Items}}{{.ID}},{{end}}0],D={},ARM=0;
-function paint(){var n=0,k=0;for(var i=0;i<IDS.length;i++){var id=IDS[i];if(!id)continue;var c=el('c'+id);if(!c||c.className.indexOf('gone')>=0)continue;n++;var d=!!D[id];if(d)k++;c.className=d?'c ok':'c';var b=el('b'+id);if(b)b.textContent=d?'↩ Вернуть':'✔ Выполнено'}
-el('hd').textContent='Выполнено '+k+' из '+n;var f=el('pf');if(f)f.style.width=(n?Math.round(k*100/n):0)+'%'}
-function apply(s){var j=jget(s);D={};var a=j.d||[];for(var i=0;i<a.length;i++)D[a[i]]=1;
-if(j.n&&j.n.indexOf('del:')===0){var c=el('c'+j.n.slice(4));if(c)c.className='c gone'}paint()}
-function hit(id){var b=el('b'+id);if(b)b.disabled=true;err('');req('d:'+id).then(function(s){apply(s);if(b)b.disabled=false},function(e){err('Ошибка: '+e);if(b)b.disabled=false})}
-function del(id){if(ARM!==id){ARM=id;el('x'+id).textContent='Точно удалить?';return}ARM=0;req('x:'+id).then(apply,function(e){err('Ошибка: '+e)})}
-function add(){req('a:').then(function(){err('Открой чат — пришлю форму')},function(e){err('Ошибка: '+e)})}
-boot(apply);
-</script>`)
-
-func renderBoard(items []boardItem, canAdd bool) (string, error) {
-	return render(tplBoard, struct {
-		Items  []boardItem
-		CanAdd bool
-	}{items, canAdd})
+func dueKB() *models.InlineKeyboardMarkup {
+	return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
+		{{Text: "Сегодня 23:59", CallbackData: "due:today"}, {Text: "Завтра 23:59", CallbackData: "due:tomorrow"}},
+		{{Text: "Через 3 дня", CallbackData: "due:3d"}, {Text: "Через неделю", CallbackData: "due:7d"}},
+		{{Text: "Без дедлайна", CallbackData: "due:none"}},
+	}}
 }
 
-// ---------------------------------------------------------------- 2. дашборд автора
-
-var tplDash = newTpl(`<div class="h">📋 Мои задания</div>
-<div id="l">{{range .Items}}<div class="c" id="c{{.ID}}"><div class="s">{{.Subject}}</div><div class="m">{{.Meta}}</div><div class="t">{{.Text}}</div>
-<div class="m" id="s{{.ID}}">Сдали: {{.Done}} из {{.Total}}</div><div class="bar"><div class="fill" id="p{{.ID}}" style="width:{{.Pct}}%"></div></div>
-<button id="x{{.ID}}" onclick="del({{.ID}})">🗑 Удалить</button></div>
-{{end}}</div><button onclick="ref()">🔄 Обновить</button><div id="e"></div>
-<script>` + widgetJS + `
-var IDS=[{{range .Items}}{{.ID}},{{end}}0],ARM=0;
-function bars(st){for(var i=0;i<IDS.length;i++){var id=IDS[i];if(!id)continue;var v=st[id];if(!v)continue;
-var e=el('s'+id);if(e)e.textContent='Сдали: '+v[0]+' из '+v[1];var p=el('p'+id);if(p)p.style.width=(v[1]?Math.round(v[0]*100/v[1]):0)+'%'}}
-function apply(s){var j=jget(s);if(j.s)bars(j.s);if(j.n&&j.n.indexOf('del:')===0){var c=el('c'+j.n.slice(4));if(c)c.className='c gone'}}
-function del(id){if(ARM!==id){ARM=id;el('x'+id).textContent='Точно удалить?';return}ARM=0;req('x:'+id).then(apply,function(e){err('Ошибка: '+e)})}
-function ref(){err('');req('r:').then(apply,function(e){err('Ошибка: '+e)})}
-boot(apply);
-</script>`)
-
-func renderDash(items []dashItem) (string, error) {
-	return render(tplDash, struct{ Items []dashItem }{items})
+func filesKB() *models.InlineKeyboardMarkup {
+	return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
+		{{Text: "Опубликовать", CallbackData: "files:done"}},
+	}}
 }
 
-// ---------------------------------------------------------------- 3. профиль
+func cardKB(h Homework, usr User, done bool, mode, page int) *models.InlineKeyboardMarkup {
+	var rows [][]models.InlineKeyboardButton
+	if usr.IsLearner() && h.Matches(usr.Student) {
+		label := "Отметить выполненным"
+		if done {
+			label = "Снять отметку"
+		}
+		rows = append(rows, []models.InlineKeyboardButton{
+			{Text: label, CallbackData: fmt.Sprintf("done:%d:%d:%d", h.ID, mode, page)},
+		})
+	}
+	if n := len(h.Attachments); n > 0 {
+		rows = append(rows, []models.InlineKeyboardButton{
+			{Text: fmt.Sprintf("Файлы (%d)", n), CallbackData: fmt.Sprintf("fl:%d", h.ID)},
+		})
+	}
+	if CanManage(usr, h) {
+		rows = append(rows, []models.InlineKeyboardButton{
+			{Text: "Изменить", CallbackData: fmt.Sprintf("edit:%d", h.ID)},
+			{Text: "Удалить", CallbackData: fmt.Sprintf("del:%d:%d:%d", h.ID, mode, page)},
+		})
+	}
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: "К списку", CallbackData: fmt.Sprintf("ls:%d:%d", mode, page)},
+	})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
 
-var tplProfile = newTpl(`<div class="h">{{.Title}}</div>
-<div class="c"><div class="s">{{.Name}}</div><div class="m">{{.Line1}}</div><div class="t">{{.Line2}}</div></div>
-<button onclick="nav('hw')">📚 ДЗ</button><button onclick="nav('stats')">📊 Статистика</button><div id="e"></div>
-<script>` + widgetJS + `
-function nav(k){err('');req('n:'+k).then(function(){err('Отправил в чат')},function(e){err('Ошибка: '+e)})}
-if(W){W.ready()}
-</script>`)
+func confirmKB(id, mode, page int) *models.InlineKeyboardMarkup {
+	return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
+		{
+			{Text: "Да, удалить", CallbackData: fmt.Sprintf("yes:%d:%d:%d", id, mode, page)},
+			{Text: "Отмена", CallbackData: fmt.Sprintf("open:%d:%d:%d", id, mode, page)},
+		},
+	}}
+}
 
-func renderProfile(v profileView) (string, error) { return render(tplProfile, v) }
-
-// ---------------------------------------------------------------- 4. статистика
-
-var tplStats = newTpl(`<div class="h">📊 {{.Title}}</div>
-{{range .Rows}}<div class="c"><div class="s">{{.Name}}</div><div class="m">{{.Done}} из {{.Total}}</div>
-<div class="bar"><div class="fill" style="width:{{.Pct}}%"></div></div></div>{{end}}
-<button onclick="ref()">🔄 Обновить</button><div id="e"></div>
-<script>` + widgetJS + `
-function ref(){err('');req('r:stats').then(function(){err('Свежая статистика — в чате')},function(e){err('Ошибка: '+e)})}
-if(W){W.ready()}
-</script>`)
-
-func renderStats(title string, rows []statRow) (string, error) {
-	return render(tplStats, struct {
-		Title string
-		Rows  []statRow
-	}{title, rows})
+func pushKB(h Homework) *models.InlineKeyboardMarkup {
+	rows := [][]models.InlineKeyboardButton{
+		{{Text: "Отметить выполненным", CallbackData: fmt.Sprintf("done:%d:0:0", h.ID)}},
+	}
+	if n := len(h.Attachments); n > 0 {
+		rows = append(rows, []models.InlineKeyboardButton{
+			{Text: fmt.Sprintf("Файлы (%d)", n), CallbackData: fmt.Sprintf("fl:%d", h.ID)},
+		})
+	}
+	rows = append(rows, []models.InlineKeyboardButton{{Text: "К списку", CallbackData: "ls:0:0"}})
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }

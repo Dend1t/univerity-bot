@@ -3,18 +3,89 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata" // TZ работает даже в scratch-образе без системной tzdata
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/joho/godotenv"
 )
+
+// ---------------------------------------------------------------- конфиг
+
+type config struct {
+	Token       string
+	DataFile    string
+	TZ          string
+	Port        string // "" — health-сервер выключен
+	MailWorkers int
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func loadConfig() (config, error) {
+	if err := godotenv.Load(); err != nil {
+		log.Println(".env не найден, читаю переменные окружения")
+	}
+
+	cfg := config{
+		Token:       os.Getenv("TELEGRAM_APITOKEN"),
+		DataFile:    envOr("DATA_FILE", "data.json"),
+		TZ:          envOr("TZ", "Europe/Moscow"),
+		Port:        envOr("PORT", "10000"),
+		MailWorkers: 2,
+	}
+	if cfg.Token == "" {
+		return cfg, errors.New("TELEGRAM_APITOKEN не задан")
+	}
+	if !strings.Contains(cfg.Token, ":") {
+		return cfg, errors.New("TELEGRAM_APITOKEN похож на мусор: ожидается вид 123456:AA...")
+	}
+
+	if v := os.Getenv("MAIL_WORKERS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 16 {
+			return cfg, fmt.Errorf("MAIL_WORKERS: нужно число 1..16, получено %q", v)
+		}
+		cfg.MailWorkers = n
+	}
+
+	switch strings.ToLower(cfg.Port) {
+	case "off", "0", "no":
+		cfg.Port = ""
+	default:
+		if _, err := strconv.Atoi(cfg.Port); err != nil {
+			return cfg, fmt.Errorf("PORT: нужно число или off, получено %q", cfg.Port)
+		}
+	}
+	return cfg, nil
+}
+
+func loadLocation(name string) *time.Location {
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		log.Printf("TZ %q не загружена (%v), использую UTC+3", name, err)
+		return time.FixedZone("MSK", 3*60*60)
+	}
+	return loc
+}
+
+// ---------------------------------------------------------------- middleware
 
 func recoverMW(next bot.HandlerFunc) bot.HandlerFunc {
 	return func(ctx context.Context, b *bot.Bot, u *models.Update) {
@@ -29,12 +100,10 @@ func recoverMW(next bot.HandlerFunc) bot.HandlerFunc {
 
 func privateOnly(next bot.HandlerFunc) bot.HandlerFunc {
 	return func(ctx context.Context, b *bot.Bot, u *models.Update) {
-		chat := u.EffectiveChat()
-		if chat != nil && chat.Type != "private" {
+		if chat := chatOf(u); chat != nil && chat.Type != "private" {
 			if u.Message != nil {
 				_, _ = b.SendMessage(ctx, &bot.SendMessageParams{
-					ChatID: chat.ID,
-					Text:   "🔒 Я работаю только в личных сообщениях.",
+					ChatID: chat.ID, Text: "🔒 Я работаю только в личных сообщениях.",
 				})
 			}
 			return
@@ -51,24 +120,28 @@ func logMW(next bot.HandlerFunc) bot.HandlerFunc {
 	}
 }
 
-func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
-}
+// ---------------------------------------------------------------- health
 
 func startHealthServer(ctx context.Context, port string) {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("Univerity Bot работает!"))
 	})
-	srv := &http.Server{Addr: ":" + port, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 	go func() {
-		log.Println("HTTP сервер запущен на порту", port)
+		log.Println("health-сервер на порту", port)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("HTTP сервер: %v", err)
+			log.Printf("health-сервер: %v", err)
 		}
 	}()
 	go func() {
@@ -79,41 +152,9 @@ func startHealthServer(ctx context.Context, port string) {
 	}()
 }
 
-func main() {
-	if err := godotenv.Load(); err != nil {
-		log.Println(".env не найден, читаю переменные окружения")
-	}
+// ---------------------------------------------------------------- регистрация
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	token := os.Getenv("TELEGRAM_APITOKEN")
-	if token == "" {
-		log.Fatal("Токен пустой!")
-	}
-
-	startHealthServer(ctx, envOr("PORT", "10000"))
-
-	a := newApp(LoadStore(os.Getenv("DATA_FILE")))
-
-	b, err := bot.New(token,
-		bot.WithDefaultHandler(a.fallback),
-		bot.WithMiddlewares(recoverMW, privateOnly, logMW),
-		bot.WithErrorsHandler(func(err error) { log.Printf("[TGBOT] %v", err) }),
-		bot.WithCheckInitTimeout(10*time.Second),
-		bot.WithWorkers(1),
-		bot.WithNotAsyncHandlers(),
-	)
-	if err != nil {
-		log.Fatal("Ошибка Telegram API:", err)
-	}
-
-	me, err := b.GetMe(ctx)
-	if err != nil {
-		log.Fatal("getMe:", err)
-	}
-	log.Printf("Бот авторизован: %s", me.Username)
-
+func setCommands(ctx context.Context, b *bot.Bot) {
 	if _, err := b.SetMyCommands(ctx, &bot.SetMyCommandsParams{
 		Commands: []models.BotCommand{
 			{Command: "start", Description: "Регистрация / меню"},
@@ -129,7 +170,10 @@ func main() {
 	}); err != nil {
 		log.Printf("setMyCommands: %v", err)
 	}
+}
 
+func registerHandlers(b *bot.Bot, a *app) {
+	// FSM первым, но кнопки меню и команды проходят мимо него (см. matchSession).
 	b.RegisterHandlerMatchFunc(a.matchSession, a.onStep)
 
 	for _, r := range []struct {
@@ -148,20 +192,91 @@ func main() {
 		h    bot.HandlerFunc
 	}{
 		{btnNewHW, a.onNewHW}, {btnMyHW, a.onMyHW}, {btnHW, a.onStudentHW},
-		{btnStats, a.onStats}, {btnProfile, a.onProfile}, {btnHelp, a.onHelp}, {btnLogout, a.onLogout},
+		{btnStats, a.onStats}, {btnProfile, a.onProfile},
+		{btnHelp, a.onHelp}, {btnLogout, a.onLogout},
 	} {
 		b.RegisterHandler(bot.HandlerTypeMessageText, r.text, bot.MatchTypeExact, r.h)
 	}
 
-	b.RegisterHandler(bot.HandlerTypeCallbackQueryData, "role:", bot.MatchTypePrefix, a.onRole)
-	b.RegisterHandler(bot.HandlerTypeCallbackQueryData, "prog:", bot.MatchTypePrefix, a.onProgram)
-	b.RegisterHandler(bot.HandlerTypeCallbackQueryData, "subj:", bot.MatchTypePrefix, a.onSubject)
-	b.RegisterHandler(bot.HandlerTypeCallbackQueryData, "aud:", bot.MatchTypePrefix, a.onAudience)
-	b.RegisterHandler(bot.HandlerTypeCallbackQueryData, "hw:", bot.MatchTypePrefix, a.onHWAction)
+	for _, r := range []struct {
+		prefix string
+		h      bot.HandlerFunc
+	}{
+		{"role:", a.onRole}, {"prog:", a.onProgram}, {"subj:", a.onSubject},
+		{"aud:", a.onAudience}, {"due:", a.onDue}, {"files:", a.onFilesDone},
+	} {
+		b.RegisterHandler(bot.HandlerTypeCallbackQueryData, r.prefix, bot.MatchTypePrefix, r.h)
+	}
 
-	b.RegisterHandlerMatchFunc(a.matchWidget, a.onWidget)
+	// ls / open / done / del / yes / edit / fl / logout
+	b.RegisterHandlerMatchFunc(a.matchCard, a.onCard)
+}
 
-	log.Println("Бот запущен, long polling…")
-	b.Start(ctx)
-	log.Println("Бот остановлен")
+// ---------------------------------------------------------------- запуск
+
+func run() error {
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	store := LoadStore(cfg.DataFile)
+	a := newApp(store, loadLocation(cfg.TZ))
+
+	if cfg.Port != "" {
+		startHealthServer(ctx, cfg.Port)
+	}
+
+	b, err := bot.New(cfg.Token,
+		bot.WithDefaultHandler(a.fallback),
+		bot.WithMiddlewares(recoverMW, privateOnly, logMW),
+		bot.WithErrorsHandler(func(err error) { log.Printf("[telegram] %v", err) }),
+		bot.WithCheckInitTimeout(10*time.Second),
+		// Обработчики последовательны: FSM не гонок. Тяжёлое — в mailer.
+		bot.WithWorkers(1),
+		bot.WithNotAsyncHandlers(),
+	)
+	if err != nil {
+		return fmt.Errorf("создание бота: %w", err)
+	}
+
+	me, err := b.GetMe(ctx)
+	if err != nil {
+		return fmt.Errorf("getMe (проверь токен и сеть): %w", err)
+	}
+	log.Printf("авторизован как @%s", me.Username)
+
+	setCommands(ctx, b)
+	registerHandlers(b, a)
+
+	a.mailer = NewMailer(b, store)
+	a.mailer.Run(cfg.MailWorkers)
+
+	var bg sync.WaitGroup
+	bg.Add(2)
+	go func() { defer bg.Done(); a.reminderLoop(ctx) }()
+	go func() { defer bg.Done(); a.sess.GCLoop(ctx) }()
+
+	port := cfg.Port
+	if port == "" {
+		port = "off"
+	}
+	log.Printf("запущен: data=%s tz=%s port=%s, long polling", cfg.DataFile, cfg.TZ, port)
+
+	b.Start(ctx) // блокируется до SIGINT/SIGTERM
+
+	log.Println("останавливаюсь: досылаю очередь и гашу фоновые задачи")
+	a.mailer.Shutdown(10 * time.Second)
+	bg.Wait()
+	log.Println("остановлен")
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatalf("фатально: %v", err)
+	}
 }

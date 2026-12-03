@@ -4,50 +4,46 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html"
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 )
 
-const (
-	btnNewHW   = "➕ Новое ДЗ"
-	btnMyHW    = "📋 Мои ДЗ"
-	btnHW      = "📚 Домашние задания"
-	btnStats   = "📊 Статистика"
-	btnProfile = "👤 Профиль"
-	btnHelp    = "❓ Помощь"
-	btnLogout  = "🚪 Выйти"
-)
+const maxFiles = 10
 
 type app struct {
-	store *Store
-	sess  *Sessions
+	store  *Store
+	sess   *Sessions
+	mailer *Mailer
+	loc    *time.Location
 }
 
-func newApp(s *Store) *app { return &app{store: s, sess: NewSessions()} }
+func newApp(s *Store, loc *time.Location) *app {
+	return &app{store: s, sess: NewSessions(), loc: loc}
+}
 
-// ================================================================ утилиты
-
-func esc(s string) string { return html.EscapeString(s) }
-
-func trunc(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
+func chatOf(u *models.Update) *models.Chat {
+	switch {
+	case u.Message != nil:
+		return &u.Message.Chat
+	case u.EditedMessage != nil:
+		return &u.EditedMessage.Chat
+	case u.CallbackQuery != nil && u.CallbackQuery.Message.Message != nil:
+		return &u.CallbackQuery.Message.Message.Chat
 	}
-	return string(r[:n]) + "…"
+	return nil
 }
 
 func chatIDOf(u *models.Update) int64 {
-	if c := u.EffectiveChat(); c != nil {
+	if c := chatOf(u); c != nil {
 		return c.ID
 	}
-	if usr := u.EffectiveUser(); usr != nil {
-		return usr.ID
+	if u.CallbackQuery != nil {
+		return u.CallbackQuery.From.ID
 	}
 	return 0
 }
@@ -56,14 +52,18 @@ func commandOf(m *models.Message) string {
 	if m == nil {
 		return ""
 	}
-	for _, e := range m.Entities {
+	text, ents := m.Text, m.Entities
+	if text == "" {
+		text, ents = m.Caption, m.CaptionEntities
+	}
+	for _, e := range ents {
 		if e.Type != models.MessageEntityTypeBotCommand || e.Offset != 0 {
 			continue
 		}
-		if e.Length <= 1 || e.Length > len(m.Text) {
+		if e.Length <= 1 || e.Length > len(text) {
 			return ""
 		}
-		cmd := m.Text[1:e.Length]
+		cmd := text[1:e.Length]
 		if i := strings.IndexByte(cmd, '@'); i >= 0 {
 			cmd = cmd[:i]
 		}
@@ -76,93 +76,32 @@ func matchCommand(name string) bot.MatchFunc {
 	return func(u *models.Update) bool { return commandOf(u.Message) == name }
 }
 
-// ================================================================ клавиатуры
-
-func kb(rows ...[]models.KeyboardButton) *models.ReplyKeyboardMarkup {
-	return &models.ReplyKeyboardMarkup{Keyboard: rows, ResizeKeyboard: true, IsPersistent: true}
-}
-
-func kbFor(u User) models.ReplyMarkup {
-	switch u.Role {
-	case RoleTeacher:
-		return kb(
-			[]models.KeyboardButton{{Text: btnNewHW}, {Text: btnMyHW}},
-			[]models.KeyboardButton{{Text: btnStats}, {Text: btnProfile}},
-			[]models.KeyboardButton{{Text: btnHelp}, {Text: btnLogout}},
-		)
-	case RoleHeadman:
-		return kb(
-			[]models.KeyboardButton{{Text: btnHW}, {Text: btnNewHW}},
-			[]models.KeyboardButton{{Text: btnMyHW}, {Text: btnStats}},
-			[]models.KeyboardButton{{Text: btnProfile}, {Text: btnLogout}},
-		)
-	case RoleStudent:
-		return kb(
-			[]models.KeyboardButton{{Text: btnHW}},
-			[]models.KeyboardButton{{Text: btnStats}, {Text: btnProfile}},
-			[]models.KeyboardButton{{Text: btnHelp}, {Text: btnLogout}},
-		)
-	}
-	return &models.ReplyKeyboardRemove{RemoveKeyboard: true}
-}
-
-func hwKB(id int) *models.InlineKeyboardMarkup {
-	return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{
-		{Text: "✏️ Изменить", CallbackData: fmt.Sprintf("hw:edit:%d", id)},
-		{Text: "🗑 Удалить", CallbackData: fmt.Sprintf("hw:del:%d", id)},
-	}}}
-}
-
-func programKB(stopText string) *models.InlineKeyboardMarkup {
-	var rows [][]models.InlineKeyboardButton
-	var row []models.InlineKeyboardButton
-	for i, p := range programs {
-		row = append(row, models.InlineKeyboardButton{Text: p.Title, CallbackData: "prog:" + p.Code})
-		if len(row) == 3 || i == len(programs)-1 {
-			rows = append(rows, row)
-			row = nil
+func cbInt(p []string, i, def int) int {
+	if i < len(p) {
+		if v, err := strconv.Atoi(p[i]); err == nil {
+			return v
 		}
 	}
-	if stopText != "" {
-		rows = append(rows, []models.InlineKeyboardButton{{Text: stopText, CallbackData: "aud:stop"}})
-	}
-	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+	return def
 }
 
-// ================================================================ форматирование
-
-func whoami(u User) string {
-	switch u.Role {
-	case RoleTeacher:
-		t, _ := teacherByID(u.TeacherID)
-		return fmt.Sprintf("👨‍🏫 <b>%s</b>\nПредмет: %s\nКод: %s", esc(t.Name), esc(t.Subject), esc(t.ID))
-	case RoleHeadman:
-		role := "Староста"
-		if u.Deputy {
-			role = "Зам. старосты"
-		}
-		return fmt.Sprintf("🧑‍✈️ <b>%s</b>\n%s", role, esc(u.Student.String()))
-	case RoleStudent:
-		return "🎓 <b>Студент</b>\n" + esc(u.Student.String())
+func attachmentOf(m *models.Message) (Attachment, bool) {
+	if m == nil {
+		return Attachment{}, false
 	}
-	return "Гость"
-}
-
-func hwCard(h Homework, done bool) string {
-	mark := ""
-	if done {
-		mark = "\n\n✅ <b>Выполнено</b>"
+	if n := len(m.Photo); n > 0 {
+		p := m.Photo[n-1]
+		return Attachment{FileID: p.FileID, Kind: "photo", Name: "photo.jpg"}, true
 	}
-	return fmt.Sprintf("<b>%s</b> · ДЗ #%d\n<i>%s</i>\n\n%s\n\n🕒 %s%s",
-		esc(h.Subject), h.ID, esc(h.Audience()), esc(h.Text),
-		h.CreatedAt.Format("02.01.2006 15:04"), mark)
+	if m.Document != nil {
+		return Attachment{FileID: m.Document.FileID, Kind: "document", Name: m.Document.FileName}, true
+	}
+	return Attachment{}, false
 }
-
-// ================================================================ отправка
 
 func (a *app) send(ctx context.Context, b *bot.Bot, chatID int64, text string, markup models.ReplyMarkup) {
 	_, err := b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: chatID, Text: text, ParseMode: "HTML", ReplyMarkup: markup,
+		ChatID: chatID, Text: text, ParseMode: models.ParseModeHTML, ReplyMarkup: markup,
 	})
 	if err == nil {
 		return
@@ -171,11 +110,29 @@ func (a *app) send(ctx context.Context, b *bot.Bot, chatID int64, text string, m
 	switch {
 	case errors.Is(err, bot.ErrorForbidden):
 		log.Printf("чат %d: бот заблокирован", chatID)
+		a.store.MarkBlocked(chatID)
 		a.sess.Clear(chatID)
 	case errors.As(err, &tooMany):
 		log.Printf("чат %d: 429, retry_after=%d", chatID, tooMany.RetryAfter)
 	default:
 		log.Printf("отправка в %d: %v", chatID, err)
+	}
+}
+
+func (a *app) sendFile(ctx context.Context, b *bot.Bot, chatID int64, h Homework, at Attachment) {
+	caption := fmt.Sprintf("ДЗ #%d · %s", h.ID, at.Name)
+	var err error
+	if at.Kind == "photo" {
+		_, err = b.SendPhoto(ctx, &bot.SendPhotoParams{
+			ChatID: chatID, Photo: models.InputFileString{Data: at.FileID}, Caption: caption,
+		})
+	} else {
+		_, err = b.SendDocument(ctx, &bot.SendDocumentParams{
+			ChatID: chatID, Document: models.InputFileString{Data: at.FileID}, Caption: caption,
+		})
+	}
+	if err != nil {
+		log.Printf("файл в %d: %v", chatID, err)
 	}
 }
 
@@ -187,20 +144,6 @@ func answer(ctx context.Context, b *bot.Bot, id, text string) {
 	}
 }
 
-func (a *app) widget(ctx context.Context, b *bot.Bot, chatID int64, doc, caption, state string) bool {
-	_, err := b.SendWidget(ctx, &bot.SendWidgetParams{
-		ChatID: chatID, HTML: doc, Height: 520,
-		AllowQueries: true, ChatData: state, Caption: caption,
-	})
-	if err != nil {
-		log.Printf("виджет недоступен (%v) — текстовый режим", err)
-		return false
-	}
-	return true
-}
-
-// ================================================================ права
-
 func (a *app) require(ctx context.Context, b *bot.Bot, chatID int64, role Role) (User, bool) {
 	u := a.store.User(chatID)
 	if u.Role == RoleNone {
@@ -208,21 +151,10 @@ func (a *app) require(ctx context.Context, b *bot.Bot, chatID int64, role Role) 
 		return u, false
 	}
 	if role != RoleNone && u.Role != role {
-		a.send(ctx, b, chatID, "🚫 Эта команда доступна другой роли.", kbFor(u))
+		a.send(ctx, b, chatID, "Эта команда доступна другой роли.", kbFor(u))
 		return u, false
 	}
 	return u, true
-}
-
-func (a *app) canManage(u User, id int) bool {
-	h, ok := a.store.HWByID(id)
-	if !ok {
-		return false
-	}
-	if h.AuthorChatID != 0 {
-		return h.AuthorChatID == u.ChatID
-	}
-	return u.Role == RoleTeacher && h.TeacherID == u.TeacherID
 }
 
 func (a *app) ownHW(usr User) []Homework {
@@ -232,8 +164,6 @@ func (a *app) ownHW(usr User) []Homework {
 	return a.store.HWOfAuthor(usr.ChatID)
 }
 
-// ================================================================ старт и роли
-
 func (a *app) onStart(ctx context.Context, b *bot.Bot, u *models.Update) {
 	a.start(ctx, b, chatIDOf(u))
 }
@@ -242,15 +172,32 @@ func (a *app) start(ctx context.Context, b *bot.Bot, chatID int64) {
 	a.sess.Clear(chatID)
 	usr := a.store.User(chatID)
 	if usr.Role != RoleNone {
-		a.send(ctx, b, chatID, "С возвращением!\n\n"+whoami(usr), kbFor(usr))
+		a.send(ctx, b, chatID, "С возвращением!\n\n"+a.whoami(usr), kbFor(usr))
 		return
 	}
-	a.send(ctx, b, chatID, "Привет! Я <b>UniverityBot</b> 🎓\n\nКто ты?",
+	a.send(ctx, b, chatID, "Привет! Я <b>UniverityBot</b>\n\nКто ты?",
 		&models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
-			{{Text: "👨‍🏫 Преподаватель", CallbackData: "role:teacher"}},
-			{{Text: "🧑‍✈️ Староста / зам", CallbackData: "role:headman"}},
-			{{Text: "🎓 Студент", CallbackData: "role:student"}},
+			{{Text: "Преподаватель", CallbackData: "role:teacher"}},
+			{{Text: "Староста / зам", CallbackData: "role:headman"}},
+			{{Text: "Студент", CallbackData: "role:student"}},
 		}})
+}
+
+func (a *app) whoami(u User) string {
+	switch u.Role {
+	case RoleTeacher:
+		t, _ := teacherByID(u.TeacherID)
+		return fmt.Sprintf("<b>Преподаватель: %s</b>\nПредмет: %s\nКод: %s", esc(t.Name), esc(t.Subject), esc(t.ID))
+	case RoleHeadman:
+		role := "Староста"
+		if u.Deputy {
+			role = "Зам. старосты"
+		}
+		return fmt.Sprintf("<b>%s</b>\n%s", role, esc(u.Student.String()))
+	case RoleStudent:
+		return "<b>Студент</b>\n" + esc(u.Student.String())
+	}
+	return "Гость"
 }
 
 func (a *app) onRole(ctx context.Context, b *bot.Bot, u *models.Update) {
@@ -264,21 +211,19 @@ func (a *app) onRole(ctx context.Context, b *bot.Bot, u *models.Update) {
 	switch q.Data {
 	case "role:teacher":
 		a.sess.Set(chatID, Session{Step: stepTeacherPass})
-		a.send(ctx, b, chatID, "🔑 Пароль вуза, формат <b>FCS00001</b>.\n<i>Стенд: FCS00001…FCS00005</i>\n\nОтмена — /cancel", nil)
+		a.send(ctx, b, chatID, "Пароль вуза, формат <b>FCS00001</b>.\n<i>Стенд: FCS00001…FCS00005</i>\n\nОтмена — /cancel", nil)
 	case "role:headman":
 		a.sess.Set(chatID, Session{Step: stepHeadmanPass})
 		a.send(ctx, b, chatID,
-			"🔑 Пароль группы, например <b>ISIT4211</b>:\n"+
+			"Пароль группы, например <b>ISIT4211</b>:\n"+
 				"• ISIT — направление (ISIT, PI, KB, IB, MKN, PRINF)\n"+
 				"• 4 — номер группы\n• 2 — курс\n• 1 — подгруппа\n"+
 				"• последняя цифра: <b>1</b> — староста, <b>2</b> — зам\n\nОтмена — /cancel", nil)
 	case "role:student":
 		a.sess.Set(chatID, Session{Step: stepFaculty})
-		a.send(ctx, b, chatID, "🏛 Укажи <b>факультет</b> (например: ФКН).\n\nОтмена — /cancel", nil)
+		a.send(ctx, b, chatID, "Укажи <b>факультет</b> (например: ФКН).\n\nОтмена — /cancel", nil)
 	}
 }
-
-// ================================================================ выбор направления
 
 func (a *app) onProgram(ctx context.Context, b *bot.Bot, u *models.Update) {
 	q := u.CallbackQuery
@@ -305,7 +250,7 @@ func (a *app) setRegProgram(ctx context.Context, b *bot.Bot, chatID int64, s Ses
 		usr.Student.Group = normalizeGroup(code, usr.Student.Group)
 		a.store.PutUser(usr)
 		a.sess.Clear(chatID)
-		a.send(ctx, b, chatID, "✅ Профиль обновлён!\n\n"+whoami(usr), kbFor(usr))
+		a.send(ctx, b, chatID, "Профиль обновлён!\n\n"+a.whoami(usr), kbFor(usr))
 		return
 	}
 	s.Step = stepCourse
@@ -316,7 +261,7 @@ func (a *app) setRegProgram(ctx context.Context, b *bot.Bot, chatID int64, s Ses
 func (a *app) setDraftProgram(ctx context.Context, b *bot.Bot, chatID int64, s Session, code string) {
 	s.Draft.Program, s.Step = code, stepHWCourse
 	a.sess.Set(chatID, s)
-	a.askAudience(ctx, b, chatID, s.Draft, "Укажи <b>курс</b> (1–6).", "👥 Всем на направлении")
+	a.askAudience(ctx, b, chatID, s.Draft, "Укажи <b>курс</b> (1–6).", "Всем на направлении")
 }
 
 func (a *app) askAudience(ctx context.Context, b *bot.Bot, chatID int64, draft Homework, question, stopText string) {
@@ -335,10 +280,20 @@ func isAudStep(step string) bool {
 	return false
 }
 
-// ================================================================ FSM
+var navButtons = map[string]bool{
+	btnNewHW: true, btnMyHW: true, btnHW: true, btnStats: true,
+	btnProfile: true, btnHelp: true, btnLogout: true,
+}
 
 func (a *app) matchSession(u *models.Update) bool {
-	return u.Message != nil && a.sess.Get(u.Message.Chat.ID).Step != stepNone
+	m := u.Message
+	if m == nil {
+		return false
+	}
+	if navButtons[strings.TrimSpace(m.Text)] || commandOf(m) != "" {
+		return false
+	}
+	return a.sess.Get(m.Chat.ID).Step != stepNone
 }
 
 func (a *app) onStep(ctx context.Context, b *bot.Bot, u *models.Update) {
@@ -346,33 +301,22 @@ func (a *app) onStep(ctx context.Context, b *bot.Bot, u *models.Update) {
 	s := a.sess.Get(chatID)
 	text := strings.TrimSpace(u.Message.Text)
 
-	switch commandOf(u.Message) {
-	case "cancel":
-		a.sess.Clear(chatID)
-		a.send(ctx, b, chatID, "❌ Действие отменено.", kbFor(a.store.User(chatID)))
-		return
-	case "start":
-		a.start(ctx, b, chatID)
-		return
-	}
-
 	switch s.Step {
-
 	case stepTeacherPass:
 		t, ok := teacherByPassword[strings.ToUpper(text)]
 		if !ok {
-			a.send(ctx, b, chatID, "❌ Пароль не найден. Пример: <b>FCS00003</b>. Или /cancel.", nil)
+			a.send(ctx, b, chatID, "Пароль не найден. Пример: <b>FCS00003</b>. Или /cancel.", nil)
 			return
 		}
 		usr := User{ChatID: chatID, Role: RoleTeacher, TeacherID: t.ID}
 		a.store.PutUser(usr)
 		a.sess.Clear(chatID)
-		a.send(ctx, b, chatID, "✅ Вход выполнен!\n\n"+whoami(usr), kbFor(usr))
+		a.send(ctx, b, chatID, "Вход выполнен!\n\n"+a.whoami(usr), kbFor(usr))
 
 	case stepHeadmanPass:
 		p, ok := parseHeadmanPassword(text)
 		if !ok {
-			a.send(ctx, b, chatID, "❌ Неверный пароль группы. Пример: <b>ISIT4211</b> (староста) или <b>ISIT4212</b> (зам). Или /cancel.", nil)
+			a.send(ctx, b, chatID, "Неверный пароль группы. Пример: <b>ISIT4211</b> (староста) или <b>ISIT4212</b> (зам). Или /cancel.", nil)
 			return
 		}
 		usr := User{
@@ -381,7 +325,7 @@ func (a *app) onStep(ctx context.Context, b *bot.Bot, u *models.Update) {
 		}
 		a.store.PutUser(usr)
 		a.sess.Set(chatID, Session{Step: stepFaculty, Reg: usr.Student, Fix: true})
-		a.send(ctx, b, chatID, "✅ Доступ открыт: <b>"+esc(prettyGroup(p.Group))+"</b>, "+
+		a.send(ctx, b, chatID, "Доступ открыт: <b>"+esc(prettyGroup(p.Group))+"</b>, "+
 			esc(programTitle(p.Program))+", "+strconv.Itoa(p.Course)+" курс.\n\nУкажи <b>факультет</b> для профиля.", nil)
 
 	case stepFaculty:
@@ -394,7 +338,7 @@ func (a *app) onStep(ctx context.Context, b *bot.Bot, u *models.Update) {
 			usr.Student.Faculty = trunc(text, 64)
 			a.store.PutUser(usr)
 			a.sess.Clear(chatID)
-			a.send(ctx, b, chatID, "✅ Профиль сохранён!\n\n"+whoami(usr), kbFor(usr))
+			a.send(ctx, b, chatID, "Профиль сохранён!\n\n"+a.whoami(usr), kbFor(usr))
 			return
 		}
 		s.Reg.Faculty, s.Step = trunc(text, 64), stepProgram
@@ -412,24 +356,30 @@ func (a *app) onStep(ctx context.Context, b *bot.Bot, u *models.Update) {
 	case stepCourse:
 		n, err := strconv.Atoi(text)
 		if err != nil || n < 1 || n > 6 {
-			a.send(ctx, b, chatID, "❌ Курс — число от 1 до 6.", nil)
+			a.send(ctx, b, chatID, "Курс — число от 1 до 6.", nil)
 			return
 		}
 		s.Reg.Course, s.Step = n, stepGroup
 		a.sess.Set(chatID, s)
-		a.send(ctx, b, chatID, "Курс: <b>"+strconv.Itoa(n)+"</b>\n\nТеперь <b>группа</b>: три цифры (например <b>421</b>) или полное название.", nil)
+		a.send(ctx, b, chatID, "Курс: <b>"+strconv.Itoa(n)+"</b>\n\nТеперь <b>группа</b>: три цифры (например <b>421</b>).", nil)
 
 	case stepGroup:
 		g := normalizeGroup(s.Reg.Program, text)
 		if g == "" {
-			a.send(ctx, b, chatID, "Напиши группу, например <b>421</b>.", nil)
+			a.send(ctx, b, chatID, "Напиши группу, например <b>421</b> (номер, курс, подгруппа).", nil)
+			return
+		}
+		if c := CourseOfGroup(g); c != s.Reg.Course {
+			a.send(ctx, b, chatID, fmt.Sprintf(
+				"Группа <b>%s</b> — это <b>%d</b> курс, а ты указал %d.\nПришли другую группу или начни заново: /start",
+				esc(prettyGroup(g)), c, s.Reg.Course), nil)
 			return
 		}
 		s.Reg.Group = g
 		usr := User{ChatID: chatID, Role: RoleStudent, Student: s.Reg}
 		a.store.PutUser(usr)
 		a.sess.Clear(chatID)
-		a.send(ctx, b, chatID, "✅ Регистрация завершена!\n\n"+whoami(usr)+"\n\nЖми «"+btnHW+"».", kbFor(usr))
+		a.send(ctx, b, chatID, "Регистрация завершена!\n\n"+a.whoami(usr)+"\n\nЖми «"+btnHW+"».", kbFor(usr))
 
 	case stepHWFac:
 		if text == "" {
@@ -438,12 +388,12 @@ func (a *app) onStep(ctx context.Context, b *bot.Bot, u *models.Update) {
 		}
 		s.Draft.Faculty, s.Step = trunc(text, 64), stepHWProgram
 		a.sess.Set(chatID, s)
-		a.send(ctx, b, chatID, "Аудитория: <b>"+esc(s.Draft.Audience())+"</b>\n\nВыбери <b>направление</b>:", programKB("👥 Всем на факультете"))
+		a.send(ctx, b, chatID, "Аудитория: <b>"+esc(s.Draft.Audience())+"</b>\n\nВыбери <b>направление</b>:", programKB("Всем на факультете"))
 
 	case stepHWProgram:
 		code, ok := normalizeProgram(text)
 		if !ok {
-			a.send(ctx, b, chatID, "Выбери направление кнопкой.", programKB("👥 Всем на направлении"))
+			a.send(ctx, b, chatID, "Выбери направление кнопкой.", programKB("Всем на направлении"))
 			return
 		}
 		a.setDraftProgram(ctx, b, chatID, s, code)
@@ -451,12 +401,12 @@ func (a *app) onStep(ctx context.Context, b *bot.Bot, u *models.Update) {
 	case stepHWCourse:
 		n, err := strconv.Atoi(text)
 		if err != nil || n < 1 || n > 6 {
-			a.send(ctx, b, chatID, "❌ Курс — число от 1 до 6.", nil)
+			a.send(ctx, b, chatID, "Курс — число от 1 до 6.", nil)
 			return
 		}
 		s.Draft.Course, s.Step = n, stepHWGroup
 		a.sess.Set(chatID, s)
-		a.askAudience(ctx, b, chatID, s.Draft, "Укажи <b>группу</b> (например 421).", "👥 Всем группам курса")
+		a.askAudience(ctx, b, chatID, s.Draft, "Укажи <b>группу</b> (например 421).", "Всем группам курса")
 
 	case stepHWGroup:
 		g := normalizeGroup(s.Draft.Program, text)
@@ -470,44 +420,147 @@ func (a *app) onStep(ctx context.Context, b *bot.Bot, u *models.Update) {
 
 	case stepHWText:
 		if text == "" {
-			a.send(ctx, b, chatID, "❌ Пустое задание. Пришли текст или /cancel.", nil)
+			a.send(ctx, b, chatID, "Пустое задание. Пришли текст или /cancel.", nil)
 			return
 		}
-		usr := a.store.User(chatID)
-		if !usr.CanPublish() {
-			a.sess.Clear(chatID)
+		s.Draft.Text, s.Step = trunc(text, 3000), stepHWDue
+		a.sess.Set(chatID, s)
+		a.send(ctx, b, chatID, "<b>Дедлайн</b>: выбери кнопкой или напиши.\n\n"+
+			"Примеры: <b>15.12</b>, <b>15.12 23:59</b>, <b>завтра</b>, <b>+3</b>", dueKB())
+
+	case stepHWDue:
+		t, ok := parseDue(text, time.Now(), a.loc)
+		if !ok {
+			a.send(ctx, b, chatID, "Не понял дату. Примеры: <b>15.12</b>, <b>15.12 23:59</b>, <b>завтра</b>, <b>+3</b>.\nИли выбери кнопкой.", dueKB())
 			return
 		}
-		h := s.Draft
-		h.AuthorChatID, h.Text = chatID, trunc(text, 3000)
-		if usr.Role == RoleTeacher {
-			t, _ := teacherByID(usr.TeacherID)
-			h.TeacherID, h.Subject = t.ID, t.Subject
+		a.setDue(ctx, b, chatID, s, t)
+
+	case stepHWFiles:
+		if at, ok := attachmentOf(u.Message); ok {
+			if len(s.Draft.Attachments) >= maxFiles {
+				a.send(ctx, b, chatID, fmt.Sprintf("Максимум %d файлов. Жми «Опубликовать».", maxFiles), filesKB())
+				return
+			}
+			s.Draft.Attachments = append(s.Draft.Attachments, at)
+			a.sess.Set(chatID, s)
+			a.send(ctx, b, chatID, fmt.Sprintf("Добавлено файлов: %d/%d.\nПришли ещё или публикуй.",
+				len(s.Draft.Attachments), maxFiles), filesKB())
+			return
 		}
-		if h.Subject == "" {
-			h.Subject = "Объявление группы"
+		switch strings.ToLower(text) {
+		case "готово", "далее", "ок", "публикуй", "да":
+			a.publish(ctx, b, chatID)
+			return
 		}
-		h = a.store.AddHW(h)
-		a.sess.Clear(chatID)
-		a.send(ctx, b, chatID, "✅ Опубликовано!\n\n"+hwCard(h, false), kbFor(usr))
+		a.send(ctx, b, chatID, "Пришли фото/документ или нажми «Опубликовать».", filesKB())
 
 	case stepHWEdit:
 		if text == "" {
-			a.send(ctx, b, chatID, "❌ Пустой текст. Пришли новый вариант или /cancel.", nil)
+			a.send(ctx, b, chatID, "Пустой текст. Пришли новый вариант или /cancel.", nil)
 			return
 		}
-		if !a.store.EditText(s.HWID, trunc(text, 3000)) {
+		usr := a.store.User(chatID)
+		if err := a.store.EditTextBy(usr, s.HWID, trunc(text, 3000)); err != nil {
 			a.sess.Clear(chatID)
-			a.send(ctx, b, chatID, "Задание уже удалено.", kbFor(a.store.User(chatID)))
+			a.send(ctx, b, chatID, esc(err.Error()), kbFor(usr))
 			return
 		}
 		h, _ := a.store.HWByID(s.HWID)
 		a.sess.Clear(chatID)
-		a.send(ctx, b, chatID, "✏️ Обновлено!\n\n"+hwCard(h, false), kbFor(a.store.User(chatID)))
+		a.send(ctx, b, chatID, "Обновлено!\n\n"+hwCard(h, false, a.loc), kbFor(usr))
 	}
 }
 
-// ================================================================ создание ДЗ
+func (a *app) setDue(ctx context.Context, b *bot.Bot, chatID int64, s Session, due time.Time) {
+	s.Draft.DueAt, s.Step = due, stepHWFiles
+	a.sess.Set(chatID, s)
+	label := "без срока"
+	if !due.IsZero() {
+		label = due.In(a.loc).Format("02.01.2006 15:04")
+	}
+	a.send(ctx, b, chatID, "Дедлайн: <b>"+esc(label)+"</b>\n\n"+
+		"Пришли фото или документ к заданию (до 10 шт.) — или сразу публикуй.", filesKB())
+}
+
+func (a *app) onDue(ctx context.Context, b *bot.Bot, u *models.Update) {
+	q := u.CallbackQuery
+	chatID := chatIDOf(u)
+	s := a.sess.Get(chatID)
+	if s.Step != stepHWDue {
+		answer(ctx, b, q.ID, "Шаг устарел")
+		return
+	}
+	now := time.Now().In(a.loc)
+	eod := func(t time.Time) time.Time {
+		return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 0, 0, a.loc)
+	}
+	var due time.Time
+	switch strings.TrimPrefix(q.Data, "due:") {
+	case "today":
+		due = eod(now)
+	case "tomorrow":
+		due = eod(now.AddDate(0, 0, 1))
+	case "3d":
+		due = eod(now.AddDate(0, 0, 3))
+	case "7d":
+		due = eod(now.AddDate(0, 0, 7))
+	case "none":
+		due = time.Time{}
+	default:
+		answer(ctx, b, q.ID, "Неизвестный вариант")
+		return
+	}
+	answer(ctx, b, q.ID, "")
+	a.setDue(ctx, b, chatID, s, due)
+}
+
+func (a *app) onFilesDone(ctx context.Context, b *bot.Bot, u *models.Update) {
+	q := u.CallbackQuery
+	chatID := chatIDOf(u)
+	if a.sess.Get(chatID).Step != stepHWFiles {
+		answer(ctx, b, q.ID, "Шаг устарел")
+		return
+	}
+	answer(ctx, b, q.ID, "")
+	a.publish(ctx, b, chatID)
+}
+
+func (a *app) publish(ctx context.Context, b *bot.Bot, chatID int64) {
+	usr := a.store.User(chatID)
+	s := a.sess.Get(chatID)
+	if !usr.CanPublish() {
+		a.sess.Clear(chatID)
+		a.send(ctx, b, chatID, "Нет прав на публикацию.", kbFor(usr))
+		return
+	}
+	h := s.Draft
+	h.AuthorChatID = chatID
+	if usr.Role == RoleTeacher {
+		t, _ := teacherByID(usr.TeacherID)
+		h.TeacherID, h.Subject = t.ID, t.Subject
+	} else {
+		h.Program, h.Course, h.Group = usr.Student.Program, usr.Student.Course, usr.Student.Group
+		h.Faculty = ""
+	}
+	if h.Subject == "" {
+		h.Subject = "Объявление группы"
+	}
+	h = a.store.AddHW(h)
+	a.sess.Clear(chatID)
+
+	ids := a.store.Audience(h, chatID)
+	a.send(ctx, b, chatID, fmt.Sprintf("Опубликовано. Получателей: <b>%d</b>\n\n", len(ids))+
+		hwCard(h, false, a.loc), cardKB(h, usr, false, ctxDash, 0))
+
+	if a.mailer == nil {
+		return
+	}
+	text := "<b>Новое задание</b>\n\n" + hwCard(h, false, a.loc)
+	for _, id := range ids {
+		a.mailer.Push(mailJob{chatID: id, text: text, markup: pushKB(h)})
+	}
+}
 
 func (a *app) onNewHW(ctx context.Context, b *bot.Bot, u *models.Update) {
 	a.startNewHW(ctx, b, chatIDOf(u))
@@ -519,20 +572,18 @@ func (a *app) startNewHW(ctx context.Context, b *bot.Bot, chatID int64) {
 		return
 	}
 	a.sess.Clear(chatID)
-
-	if usr.Role == RoleHeadman {
+	switch usr.Role {
+	case RoleHeadman:
 		a.startHeadmanHW(ctx, b, chatID)
-		return
+	case RoleTeacher:
+		a.send(ctx, b, chatID, "Кому назначить задание?", &models.InlineKeyboardMarkup{
+			InlineKeyboard: [][]models.InlineKeyboardButton{
+				{{Text: "Всем студентам", CallbackData: "aud:all"}},
+				{{Text: "Выбрать аудиторию", CallbackData: "aud:pick"}},
+			}})
+	default:
+		a.send(ctx, b, chatID, "Публиковать ДЗ могут преподаватель и староста.", kbFor(usr))
 	}
-	if usr.Role != RoleTeacher {
-		a.send(ctx, b, chatID, "🚫 Публиковать ДЗ могут преподаватель и староста.", kbFor(usr))
-		return
-	}
-	a.send(ctx, b, chatID, "Кому назначить задание?", &models.InlineKeyboardMarkup{
-		InlineKeyboard: [][]models.InlineKeyboardButton{
-			{{Text: "👥 Всем студентам", CallbackData: "aud:all"}},
-			{{Text: "🎯 Выбрать аудиторию", CallbackData: "aud:pick"}},
-		}})
 }
 
 func (a *app) startHeadmanHW(ctx context.Context, b *bot.Bot, chatID int64) {
@@ -546,11 +597,9 @@ func (a *app) startHeadmanHW(ctx context.Context, b *bot.Bot, chatID int64) {
 		rows = append(rows, []models.InlineKeyboardButton{{Text: s, CallbackData: "subj:" + strconv.Itoa(i)}})
 	}
 	a.sess.Set(chatID, Session{Draft: Homework{
-		Program: usr.Student.Program,
-		Course:  usr.Student.Course,
-		Group:   usr.Student.Group,
+		Program: usr.Student.Program, Course: usr.Student.Course, Group: usr.Student.Group,
 	}})
-	a.send(ctx, b, chatID, "📌 Задание для группы <b>"+esc(prettyGroup(usr.Student.Group))+
+	a.send(ctx, b, chatID, "Задание для группы <b>"+esc(prettyGroup(usr.Student.Group))+
 		"</b>\n\nВыбери предмет:", &models.InlineKeyboardMarkup{InlineKeyboard: rows})
 }
 
@@ -570,9 +619,7 @@ func (a *app) onSubject(ctx context.Context, b *bot.Bot, u *models.Update) {
 	s := a.sess.Get(chatID)
 	s.Draft = Homework{
 		Subject: subs[idx],
-		Program: usr.Student.Program,
-		Course:  usr.Student.Course,
-		Group:   usr.Student.Group,
+		Program: usr.Student.Program, Course: usr.Student.Course, Group: usr.Student.Group,
 	}
 	s.Step = stepHWText
 	a.sess.Set(chatID, s)
@@ -593,7 +640,7 @@ func (a *app) onAudience(ctx context.Context, b *bot.Bot, u *models.Update) {
 		a.send(ctx, b, chatID, "Аудитория: <b>все студенты</b>\n\nОтправь <b>текст задания</b>.\nОтмена — /cancel", nil)
 	case "aud:pick":
 		a.sess.Set(chatID, Session{Step: stepHWFac})
-		a.askAudience(ctx, b, chatID, Homework{}, "Укажи <b>факультет</b>.", "👥 Всем студентам")
+		a.askAudience(ctx, b, chatID, Homework{}, "Укажи <b>факультет</b>.", "Всем студентам")
 	case "aud:stop":
 		s := a.sess.Get(chatID)
 		if !isAudStep(s.Step) {
@@ -606,121 +653,12 @@ func (a *app) onAudience(ctx context.Context, b *bot.Bot, u *models.Update) {
 	}
 }
 
-// ================================================================ мои ДЗ (дашборд)
+func (a *app) onStudentHW(ctx context.Context, b *bot.Bot, u *models.Update) {
+	a.showBoard(ctx, b, chatIDOf(u))
+}
 
 func (a *app) onMyHW(ctx context.Context, b *bot.Bot, u *models.Update) {
 	a.showDash(ctx, b, chatIDOf(u))
-}
-
-func (a *app) showDash(ctx context.Context, b *bot.Bot, chatID int64) {
-	usr, ok := a.require(ctx, b, chatID, RoleNone)
-	if !ok {
-		return
-	}
-	if !usr.CanPublish() {
-		a.send(ctx, b, chatID, "🚫 Раздел доступен преподавателю и старосте.", kbFor(usr))
-		return
-	}
-	list := a.ownHW(usr)
-	if len(list) == 0 {
-		a.send(ctx, b, chatID, "Пока нет своих заданий. Нажми «"+btnNewHW+"».", kbFor(usr))
-		return
-	}
-
-	items := make([]dashItem, 0, 12)
-	for i, h := range list {
-		if i == 12 {
-			break
-		}
-		d, t := a.store.DoneStats(h)
-		items = append(items, dashItem{
-			ID: h.ID, Subject: h.Subject,
-			Meta: fmt.Sprintf("#%d · %s", h.ID, trunc(h.Audience(), 46)),
-			Text: trunc(h.Text, 140), Done: d, Total: t, Pct: pct(d, t),
-		})
-	}
-	if doc, err := renderDash(items); err == nil {
-		if a.widget(ctx, b, chatID, doc, "📋 Твои задания и статистика сдачи", encodeState(wState{})) {
-			return
-		}
-	}
-	for _, h := range list {
-		d, t := a.store.DoneStats(h)
-		a.send(ctx, b, chatID, hwCard(h, false)+fmt.Sprintf("\n\n📊 Сдали: <b>%d</b> из %d", d, t), hwKB(h.ID))
-	}
-}
-
-func (a *app) onHWAction(ctx context.Context, b *bot.Bot, u *models.Update) {
-	q := u.CallbackQuery
-	chatID := chatIDOf(u)
-	parts := strings.Split(q.Data, ":")
-	if len(parts) != 3 {
-		answer(ctx, b, q.ID, "")
-		return
-	}
-	id, err := strconv.Atoi(parts[2])
-	if err != nil {
-		answer(ctx, b, q.ID, "Некорректный ID")
-		return
-	}
-	usr := a.store.User(chatID)
-	if !usr.CanPublish() {
-		answer(ctx, b, q.ID, "Нет прав")
-		return
-	}
-	h, found := a.store.HWByID(id)
-	if !found {
-		answer(ctx, b, q.ID, "Задание уже удалено")
-		return
-	}
-	if !a.canManage(usr, id) {
-		answer(ctx, b, q.ID, "Это чужая запись")
-		return
-	}
-
-	msgID := 0
-	if q.Message.Message != nil {
-		msgID = q.Message.Message.ID
-	}
-
-	switch parts[1] {
-	case "edit":
-		a.sess.Set(chatID, Session{Step: stepHWEdit, HWID: id})
-		answer(ctx, b, q.ID, "Жду новый текст")
-		a.send(ctx, b, chatID, fmt.Sprintf("✏️ Пришли новый текст для ДЗ #%d.\nОтмена — /cancel", id), nil)
-	case "del":
-		answer(ctx, b, q.ID, "")
-		confirm := &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{
-			{Text: "✅ Да, удалить", CallbackData: fmt.Sprintf("hw:yes:%d", id)},
-			{Text: "↩️ Отмена", CallbackData: fmt.Sprintf("hw:no:%d", id)},
-		}}}
-		if msgID != 0 {
-			_, _ = b.EditMessageReplyMarkup(ctx, &bot.EditMessageReplyMarkupParams{ChatID: chatID, MessageID: msgID, ReplyMarkup: confirm})
-		} else {
-			a.send(ctx, b, chatID, fmt.Sprintf("Удалить ДЗ #%d?", id), confirm)
-		}
-	case "yes":
-		a.store.DeleteHW(id)
-		a.sess.Clear(chatID)
-		answer(ctx, b, q.ID, "Удалено")
-		text := fmt.Sprintf("🗑 Задание <b>#%d</b> (%s) удалено.", id, esc(h.Subject))
-		if msgID != 0 {
-			_, _ = b.EditMessageText(ctx, &bot.EditMessageTextParams{ChatID: chatID, MessageID: msgID, Text: text, ParseMode: "HTML"})
-		} else {
-			a.send(ctx, b, chatID, text, kbFor(usr))
-		}
-	case "no":
-		answer(ctx, b, q.ID, "Отменено")
-		if msgID != 0 {
-			_, _ = b.EditMessageReplyMarkup(ctx, &bot.EditMessageReplyMarkupParams{ChatID: chatID, MessageID: msgID, ReplyMarkup: hwKB(id)})
-		}
-	}
-}
-
-// ================================================================ борд студента/старосты
-
-func (a *app) onStudentHW(ctx context.Context, b *bot.Bot, u *models.Update) {
-	a.showBoard(ctx, b, chatIDOf(u))
 }
 
 func (a *app) showBoard(ctx context.Context, b *bot.Bot, chatID int64) {
@@ -734,267 +672,374 @@ func (a *app) showBoard(ctx context.Context, b *bot.Bot, chatID int64) {
 	}
 	if usr.Student.Program == "" {
 		a.sess.Set(chatID, Session{Step: stepProgram, Reg: usr.Student, Fix: true})
-		a.send(ctx, b, chatID, "🆕 Уточни <b>направление</b>:", programKB(""))
+		a.send(ctx, b, chatID, "Уточни <b>направление</b>:", programKB(""))
 		return
 	}
-
-	list := a.store.HWForStudent(usr.Student)
-	if len(list) == 0 {
-		a.send(ctx, b, chatID, "🎉 Для твоей группы заданий пока нет.", kbFor(usr))
-		return
-	}
-
-	done := map[int]bool{}
-	for _, id := range usr.Done {
-		done[id] = true
-	}
-	items := make([]boardItem, 0, 8)
-	for i, h := range list {
-		if i == 8 {
-			break
-		}
-		items = append(items, boardItem{
-			ID: h.ID, Subject: h.Subject,
-			Meta: fmt.Sprintf("#%d · %s · %s", h.ID, trunc(h.Audience(), 40), h.CreatedAt.Format("02.01")),
-			Text: trunc(h.Text, 150),
-			Mine: a.canManage(usr, h.ID),
-		})
-	}
-	if doc, err := renderBoard(items, usr.Role == RoleHeadman); err == nil {
-		if a.widget(ctx, b, chatID, doc, "📚 Задания группы "+prettyGroup(usr.Student.Group), encodeState(wState{Done: usr.Done})) {
-			return
-		}
-	}
-	a.send(ctx, b, chatID, fmt.Sprintf("📚 Заданий: <b>%d</b>", len(list)), kbFor(usr))
-	for i, h := range list {
-		if i == 15 {
-			break
-		}
-		var markup models.ReplyMarkup
-		if a.canManage(usr, h.ID) {
-			markup = hwKB(h.ID)
-		}
-		a.send(ctx, b, chatID, hwCard(h, done[h.ID]), markup)
-	}
+	text, markup := a.renderList(usr, ctxAll, 0)
+	a.send(ctx, b, chatID, text, markup)
 }
 
-// ================================================================ профиль и статистика
-
-func (a *app) onProfile(ctx context.Context, b *bot.Bot, u *models.Update) {
-	a.showProfile(ctx, b, chatIDOf(u))
-}
-
-func (a *app) showProfile(ctx context.Context, b *bot.Bot, chatID int64) {
+func (a *app) showDash(ctx context.Context, b *bot.Bot, chatID int64) {
 	usr, ok := a.require(ctx, b, chatID, RoleNone)
 	if !ok {
 		return
 	}
-	v := profileView{Title: "👤 Профиль", Name: usr.Role.Title(), Line1: usr.Student.String()}
-	switch usr.Role {
-	case RoleTeacher:
-		t, _ := teacherByID(usr.TeacherID)
-		v.Name, v.Line1 = t.Name, t.Subject
-		v.Line2 = fmt.Sprintf("Опубликовано заданий: %d", len(a.store.HWOfTeacher(t.ID)))
-	case RoleHeadman:
-		if usr.Deputy {
-			v.Name = "Зам. старосты"
-		}
-		v.Line2 = fmt.Sprintf("Своих записей: %d", len(a.store.HWOfAuthor(chatID)))
-	default:
-		v.Line2 = fmt.Sprintf("Отмечено выполненных: %d", len(usr.Done))
+	if !usr.CanPublish() {
+		a.send(ctx, b, chatID, "Раздел доступен преподавателю и старосте.", kbFor(usr))
+		return
 	}
-	if doc, err := renderProfile(v); err == nil {
-		if a.widget(ctx, b, chatID, doc, "👤 Профиль", encodeState(wState{})) {
+	text, markup := a.renderList(usr, ctxDash, 0)
+	a.send(ctx, b, chatID, text, markup)
+}
+
+func (a *app) listFor(usr User, mode int) []Homework {
+	if mode == ctxDash {
+		return a.ownHW(usr)
+	}
+	list := a.store.HWForStudent(usr.Student)
+	if mode == ctxUndone {
+		out := make([]Homework, 0, len(list))
+		for _, h := range list {
+			if !hasID(usr.Done, h.ID) {
+				out = append(out, h)
+			}
+		}
+		return out
+	}
+	return list
+}
+
+func (a *app) renderList(usr User, mode, page int) (string, *models.InlineKeyboardMarkup) {
+	list := a.listFor(usr, mode)
+	pages := (len(list) + pageSize - 1) / pageSize
+	if pages == 0 {
+		pages = 1
+	}
+	if page < 0 {
+		page = 0
+	}
+	if page > pages-1 {
+		page = pages - 1
+	}
+
+	var sb strings.Builder
+	if mode == ctxDash {
+		sb.WriteString("<b>Мои задания</b>")
+	} else {
+		sb.WriteString("<b>Задания</b> · " + esc(prettyGroup(usr.Student.Group)))
+		if mode == ctxUndone {
+			sb.WriteString(" · только несданные")
+		}
+	}
+	sb.WriteString(fmt.Sprintf("\nВсего: %d · стр. %d/%d\n", len(list), page+1, pages))
+	if len(list) == 0 {
+		sb.WriteString("\nПока пусто")
+	}
+
+	var rows [][]models.InlineKeyboardButton
+	var row []models.InlineKeyboardButton
+	end := (page + 1) * pageSize
+	if end > len(list) {
+		end = len(list)
+	}
+	for _, h := range list[page*pageSize : end] {
+		var label string
+		if mode == ctxDash {
+			d, t := a.store.DoneStats(h)
+			sb.WriteString(fmt.Sprintf("\n<b>#%d</b> %s\nСдали: %d из %d · %s\n",
+				h.ID, esc(trunc(h.Subject, 30)), d, t, esc(dueLabel(h, a.loc))))
+			label = fmt.Sprintf("#%d", h.ID)
+		} else {
+			mark := "[ ]"
+			if hasID(usr.Done, h.ID) {
+				mark = "[x]"
+			}
+			sb.WriteString(fmt.Sprintf("\n%s <b>#%d</b> %s\nСрок: %s\n",
+				mark, h.ID, esc(trunc(h.Subject, 30)), esc(dueLabel(h, a.loc))))
+			label = fmt.Sprintf("%s #%d", mark, h.ID)
+		}
+		row = append(row, models.InlineKeyboardButton{
+			Text: label, CallbackData: fmt.Sprintf("open:%d:%d:%d", h.ID, mode, page),
+		})
+		if len(row) == 2 {
+			rows = append(rows, row)
+			row = nil
+		}
+	}
+	if len(row) > 0 {
+		rows = append(rows, row)
+	}
+
+	var nav []models.InlineKeyboardButton
+	if page > 0 {
+		nav = append(nav, models.InlineKeyboardButton{Text: "Назад", CallbackData: fmt.Sprintf("ls:%d:%d", mode, page-1)})
+	}
+	nav = append(nav, models.InlineKeyboardButton{Text: "Обновить", CallbackData: fmt.Sprintf("ls:%d:%d", mode, page)})
+	if page+1 < pages {
+		nav = append(nav, models.InlineKeyboardButton{Text: "Вперёд", CallbackData: fmt.Sprintf("ls:%d:%d", mode, page+1)})
+	}
+	rows = append(rows, nav)
+
+	if mode != ctxDash {
+		if mode == ctxAll {
+			rows = append(rows, []models.InlineKeyboardButton{{Text: "Только несданные", CallbackData: "ls:1:0"}})
+		} else {
+			rows = append(rows, []models.InlineKeyboardButton{{Text: "Показать все", CallbackData: "ls:0:0"}})
+		}
+	} else {
+		sb.WriteString("\n<i>«из N» — зарегистрированные в боте студенты аудитории.</i>")
+	}
+	return sb.String(), &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func (a *app) renderCard(usr User, h Homework, mode, page int) (string, *models.InlineKeyboardMarkup) {
+	done := hasID(usr.Done, h.ID)
+	text := hwCard(h, done, a.loc)
+	if mode == ctxDash || CanManage(usr, h) {
+		d, t := a.store.DoneStats(h)
+		text += fmt.Sprintf("\n\nСдали: <b>%d</b> из %d (%d%%)", d, t, pct(d, t))
+	}
+	if n := len(h.Attachments); n > 0 {
+		text += fmt.Sprintf("\nВложений: %d", n)
+	}
+	return text, cardKB(h, usr, done, mode, page)
+}
+
+func (a *app) matchCard(u *models.Update) bool {
+	if u.CallbackQuery == nil {
+		return false
+	}
+	for _, p := range []string{"ls:", "open:", "done:", "del:", "yes:", "edit:", "fl:", "logout:"} {
+		if strings.HasPrefix(u.CallbackQuery.Data, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) onCard(ctx context.Context, b *bot.Bot, u *models.Update) {
+	q := u.CallbackQuery
+	chatID := chatIDOf(u)
+	p := strings.Split(q.Data, ":")
+	usr := a.store.User(chatID)
+
+	msgID := 0
+	if q.Message.Message != nil {
+		msgID = q.Message.Message.ID
+	}
+	edit := func(text string, markup *models.InlineKeyboardMarkup) {
+		if msgID == 0 {
+			a.send(ctx, b, chatID, text, markup)
 			return
 		}
+		if _, err := b.EditMessageText(ctx, &bot.EditMessageTextParams{
+			ChatID: chatID, MessageID: msgID, Text: text,
+			ParseMode: models.ParseModeHTML, ReplyMarkup: markup,
+		}); err != nil && !strings.Contains(err.Error(), "not modified") {
+			log.Printf("edit в %d: %v", chatID, err)
+		}
 	}
-	a.send(ctx, b, chatID, whoami(usr)+"\n"+esc(v.Line2), kbFor(usr))
+
+	if p[0] != "logout" && usr.Role == RoleNone {
+		answer(ctx, b, q.ID, "Сначала /start")
+		return
+	}
+	mode, page := cbInt(p, 2, 0), cbInt(p, 3, 0)
+	if usr.Role == RoleTeacher && mode != ctxDash {
+		mode = ctxDash
+	}
+
+	switch p[0] {
+	case "ls":
+		answer(ctx, b, q.ID, "")
+		edit(a.renderList(usr, cbInt(p, 1, 0), cbInt(p, 2, 0)))
+
+	case "open":
+		id := cbInt(p, 1, 0)
+		h, ok := a.store.HWByID(id)
+		if !ok {
+			answer(ctx, b, q.ID, "Задание удалено")
+			edit(a.renderList(usr, mode, page))
+			return
+		}
+		answer(ctx, b, q.ID, "")
+		edit(a.renderCard(usr, h, mode, page))
+
+	case "done":
+		id := cbInt(p, 1, 0)
+		done, err := a.store.ToggleDone(chatID, id)
+		if err != nil {
+			answer(ctx, b, q.ID, err.Error())
+			return
+		}
+		if done {
+			answer(ctx, b, q.ID, "Отмечено")
+		} else {
+			answer(ctx, b, q.ID, "Отметка снята")
+		}
+		usr = a.store.User(chatID)
+		h, ok := a.store.HWByID(id)
+		if !ok {
+			edit(a.renderList(usr, mode, page))
+			return
+		}
+		edit(a.renderCard(usr, h, mode, page))
+
+	case "del":
+		id := cbInt(p, 1, 0)
+		h, ok := a.store.HWByID(id)
+		if !ok || !CanManage(usr, h) {
+			answer(ctx, b, q.ID, "Нет прав или задание удалено")
+			return
+		}
+		answer(ctx, b, q.ID, "")
+		edit(hwCard(h, false, a.loc)+"\n\n<b>Удалить задание?</b>", confirmKB(id, mode, page))
+
+	case "yes":
+		id := cbInt(p, 1, 0)
+		if err := a.store.DeleteHWBy(usr, id); err != nil {
+			answer(ctx, b, q.ID, err.Error())
+			return
+		}
+		a.sess.Clear(chatID)
+		answer(ctx, b, q.ID, "Удалено")
+		edit(a.renderList(usr, mode, page))
+
+	case "edit":
+		id := cbInt(p, 1, 0)
+		h, ok := a.store.HWByID(id)
+		if !ok || !CanManage(usr, h) {
+			answer(ctx, b, q.ID, "Нет прав или задание удалено")
+			return
+		}
+		a.sess.Set(chatID, Session{Step: stepHWEdit, HWID: id})
+		answer(ctx, b, q.ID, "Жду новый текст")
+		a.send(ctx, b, chatID, fmt.Sprintf("Пришли новый текст для ДЗ #%d.\nОтмена — /cancel", id), nil)
+
+	case "fl":
+		id := cbInt(p, 1, 0)
+		h, ok := a.store.HWByID(id)
+		if !ok {
+			answer(ctx, b, q.ID, "Задание удалено")
+			return
+		}
+		answer(ctx, b, q.ID, "Отправляю файлы")
+		for _, at := range h.Attachments {
+			a.sendFile(ctx, b, chatID, h, at)
+		}
+
+	case "logout":
+		if len(p) > 1 && p[1] == "yes" {
+			a.store.DropUser(chatID)
+			a.sess.Clear(chatID)
+			answer(ctx, b, q.ID, "Профиль удалён")
+			edit("Ты вышел. Профиль и отметки о сдаче удалены.", nil)
+			a.start(ctx, b, chatID)
+			return
+		}
+		answer(ctx, b, q.ID, "Отменено")
+		edit("Выход отменён.", nil)
+	}
+}
+
+func (a *app) onProfile(ctx context.Context, b *bot.Bot, u *models.Update) {
+	chatID := chatIDOf(u)
+	usr, ok := a.require(ctx, b, chatID, RoleNone)
+	if !ok {
+		return
+	}
+	extra := ""
+	switch usr.Role {
+	case RoleTeacher:
+		extra = fmt.Sprintf("Опубликовано заданий: %d", len(a.store.HWOfTeacher(usr.TeacherID)))
+	case RoleHeadman:
+		extra = fmt.Sprintf("Своих записей: %d", len(a.store.HWOfAuthor(chatID)))
+	default:
+		extra = fmt.Sprintf("Отмечено выполненных: %d", len(usr.Done))
+	}
+	a.send(ctx, b, chatID, a.whoami(usr)+"\n"+esc(extra), kbFor(usr))
 }
 
 func (a *app) onStats(ctx context.Context, b *bot.Bot, u *models.Update) {
-	a.showStats(ctx, b, chatIDOf(u))
-}
-
-func (a *app) statsRows(usr User) (string, []statRow) {
-	if usr.CanPublish() {
-		list := a.ownHW(usr)
-		rows := make([]statRow, 0, 10)
-		for i, h := range list {
-			if i == 10 {
-				break
-			}
-			d, t := a.store.DoneStats(h)
-			rows = append(rows, statRow{Name: fmt.Sprintf("#%d %s", h.ID, trunc(h.Subject, 28)), Done: d, Total: t, Pct: pct(d, t)})
-		}
-		return "Сдача по моим заданиям", rows
+	chatID := chatIDOf(u)
+	usr, ok := a.require(ctx, b, chatID, RoleNone)
+	if !ok {
+		return
 	}
-
-	list := a.store.HWForStudent(usr.Student)
-	done := map[int]bool{}
-	for _, id := range usr.Done {
-		done[id] = true
+	var list []Homework
+	title := "Мой прогресс по предметам"
+	if usr.CanPublish() {
+		title = "Сдача по моим заданиям"
+		list = a.ownHW(usr)
+	} else {
+		list = a.store.HWForStudent(usr.Student)
+	}
+	if len(list) == 0 {
+		a.send(ctx, b, chatID, "Пока нечего показывать.", kbFor(usr))
+		return
 	}
 	agg := map[string][2]int{}
 	var order []string
 	for _, h := range list {
-		v := agg[h.Subject]
-		v[1]++
-		if done[h.ID] {
-			v[0]++
-		}
 		if _, seen := agg[h.Subject]; !seen {
 			order = append(order, h.Subject)
 		}
+		v := agg[h.Subject]
+		if usr.CanPublish() {
+			d, t := a.store.DoneStats(h)
+			v[0] += d
+			v[1] += t
+		} else {
+			v[1]++
+			if hasID(usr.Done, h.ID) {
+				v[0]++
+			}
+		}
 		agg[h.Subject] = v
 	}
-	rows := make([]statRow, 0, len(order))
+	var sb strings.Builder
+	sb.WriteString("<b>" + esc(title) + "</b>\n")
+	td, tt := 0, 0
 	for _, s := range order {
 		v := agg[s]
-		rows = append(rows, statRow{Name: s, Done: v[0], Total: v[1], Pct: pct(v[0], v[1])})
+		td += v[0]
+		tt += v[1]
+		sb.WriteString(fmt.Sprintf("\n%s — <b>%d</b> из %d (%d%%)", esc(s), v[0], v[1], pct(v[0], v[1])))
 	}
-	return "Мой прогресс по предметам", rows
-}
-
-func (a *app) showStats(ctx context.Context, b *bot.Bot, chatID int64) {
-	usr, ok := a.require(ctx, b, chatID, RoleNone)
-	if !ok {
-		return
-	}
-	title, rows := a.statsRows(usr)
-	if len(rows) == 0 {
-		a.send(ctx, b, chatID, "📊 Пока нечего показывать.", kbFor(usr))
-		return
-	}
-	if doc, err := renderStats(title, rows); err == nil {
-		if a.widget(ctx, b, chatID, doc, "📊 "+title, encodeState(wState{})) {
-			return
-		}
-	}
-	var sb strings.Builder
-	sb.WriteString("📊 <b>" + esc(title) + "</b>\n")
-	for _, r := range rows {
-		sb.WriteString(fmt.Sprintf("\n%s — <b>%d</b> из %d", esc(r.Name), r.Done, r.Total))
-	}
+	sb.WriteString(fmt.Sprintf("\n\n<b>Итого: %d из %d (%d%%)</b>", td, tt, pct(td, tt)))
 	a.send(ctx, b, chatID, sb.String(), kbFor(usr))
 }
 
-// ================================================================ виджеты: роутер
-
-func (a *app) dashStats(usr User) map[int][2]int {
-	out := map[int][2]int{}
-	list := a.ownHW(usr)
-	for i, h := range list {
-		if i == 12 {
-			break
-		}
-		d, t := a.store.DoneStats(h)
-		out[h.ID] = [2]int{d, t}
-	}
-	return out
-}
-
-func (a *app) matchWidget(u *models.Update) bool { return u.WidgetQuery != nil }
-
-func (a *app) onWidget(ctx context.Context, b *bot.Bot, u *models.Update) {
-	q := u.WidgetQuery
-	chatID := q.From.ID
-	if q.Chat != nil {
-		chatID = q.Chat.ID
-	}
-	usr := a.store.User(chatID)
-	data := q.Data
-	st := wState{}
-
-	switch {
-	case strings.HasPrefix(data, "d:"):
-		id, _ := strconv.Atoi(data[2:])
-		if _, ok := a.store.HWByID(id); ok {
-			st.Done = a.store.ToggleDone(chatID, id)
-		} else {
-			st.Done = usr.Done
-			st.Note = "нет такого ДЗ"
-		}
-
-	case strings.HasPrefix(data, "x:"):
-		id, _ := strconv.Atoi(data[2:])
-		if a.canManage(usr, id) {
-			a.store.DeleteHW(id)
-			st.Note = "del:" + strconv.Itoa(id)
-		} else {
-			st.Note = "нет прав"
-		}
-		st.Done = a.store.User(chatID).Done
-
-	case data == "a:":
-		if usr.Role == RoleHeadman {
-			a.startHeadmanHW(ctx, b, chatID)
-			st.Note = "ok"
-		} else {
-			st.Note = "нет прав"
-		}
-
-	case strings.HasPrefix(data, "n:"):
-		switch data[2:] {
-		case "hw":
-			a.showBoard(ctx, b, chatID)
-		case "stats":
-			a.showStats(ctx, b, chatID)
-		}
-		st.Note = "ok"
-
-	case data == "r:":
-		st.Stats = a.dashStats(usr)
-
-	case data == "r:stats":
-		a.showStats(ctx, b, chatID)
-		st.Note = "ok"
-	}
-
-	payload := encodeState(st)
-	if _, err := b.AnswerWidgetQuery(ctx, &bot.AnswerWidgetQueryParams{
-		WidgetQueryID: q.ID, Data: payload,
-	}); err != nil {
-		log.Printf("answerWidgetQuery: %v", err)
-	}
-	if q.MessageID != 0 {
-		if _, err := b.EditMessageWidgetData(ctx, &bot.EditMessageWidgetDataParams{
-			ChatID: chatID, MessageID: q.MessageID, ChatData: &payload,
-		}); err != nil {
-			log.Printf("editMessageWidgetData: %v", err)
-		}
-	}
-}
-
-// ================================================================ меню
-
 func (a *app) onLogout(ctx context.Context, b *bot.Bot, u *models.Update) {
 	chatID := chatIDOf(u)
-	a.store.DropUser(chatID)
-	a.sess.Clear(chatID)
-	a.send(ctx, b, chatID, "🚪 Ты вышел. Профиль удалён.", kbFor(User{}))
-	a.start(ctx, b, chatID)
+	a.send(ctx, b, chatID, "Выйти? Профиль и все отметки о сдаче будут удалены.",
+		&models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{
+			{Text: "Да, выйти", CallbackData: "logout:yes"},
+			{Text: "Остаться", CallbackData: "logout:no"},
+		}}})
 }
 
 func (a *app) onCancel(ctx context.Context, b *bot.Bot, u *models.Update) {
 	chatID := chatIDOf(u)
 	a.sess.Clear(chatID)
-	a.send(ctx, b, chatID, "Сейчас нечего отменять.", kbFor(a.store.User(chatID)))
+	a.send(ctx, b, chatID, "Действие отменено.", kbFor(a.store.User(chatID)))
 }
 
 func (a *app) onHelp(ctx context.Context, b *bot.Bot, u *models.Update) {
 	chatID := chatIDOf(u)
 	usr := a.store.User(chatID)
-	text := "❓ <b>Помощь</b>\n\n/start — меню / смена роли\n/help — справка\n/cancel — отменить шаг\n"
+	text := "<b>Помощь</b>\n\n/start — меню / смена роли\n/help — справка\n/cancel — отменить шаг\n"
 	switch usr.Role {
 	case RoleTeacher:
-		text += "\n<b>Преподаватель:</b>\n/new — ДЗ (всем / факультет / направление / курс / группа)\n/list — мои ДЗ\n/stats — статистика сдачи"
+		text += "\n<b>Преподаватель:</b>\n/new — ДЗ: аудитория, текст, дедлайн, файлы\n/list — мои ДЗ и сдача\n/stats — статистика"
 	case RoleHeadman:
-		text += "\n<b>Староста:</b>\n/new — ДЗ <b>только своей группе</b>\n/hw — задания группы\n/list — мои записи\n/stats — статистика группы"
+		text += "\n<b>Староста:</b>\n/new — ДЗ своей группе\n/hw — задания группы\n/list — мои записи\n/stats — статистика"
 	case RoleStudent:
-		text += "\n<b>Студент:</b>\n/hw — задания\n/stats — мой прогресс\n/profile — профиль"
+		text += "\n<b>Студент:</b>\n/hw — задания, пагинация и фильтр несданных\n/stats — мой прогресс\n/profile — профиль"
 	default:
 		text += "\nСначала зарегистрируйся: /start"
 	}
+	text += "\n\nО новых ДЗ и дедлайнах (за 24 ч и за 2 ч) я напомню сам."
 	a.send(ctx, b, chatID, text, kbFor(usr))
 }
 

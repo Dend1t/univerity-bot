@@ -1,17 +1,19 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
-
-// ---------------------------------------------------------------- роли
 
 type Role string
 
@@ -34,8 +36,6 @@ func (r Role) Title() string {
 	return "Гость"
 }
 
-// ---------------------------------------------------------------- направления
-
 type Program struct{ Code, Title string }
 
 var programs = []Program{
@@ -48,7 +48,7 @@ var programs = []Program{
 }
 
 var programAlias = func() map[string]string {
-	m := map[string]string{}
+	m := make(map[string]string, len(programs)*2)
 	for _, p := range programs {
 		m[p.Code] = p.Code
 		m[p.Title] = p.Code
@@ -90,26 +90,33 @@ func isDigits(s string) bool {
 	return true
 }
 
-// ---------------------------------------------------------------- группы
-
 func canonGroup(code, digits string) string { return code + "-" + digits }
 
-// normalizeGroup приводит «421», «ИСИТ-421», «isit 421» к канону ISIT-421.
 func normalizeGroup(code, raw string) string {
-	g := strings.ToUpper(strings.TrimSpace(raw))
-	g = strings.NewReplacer(" ", "", "_", "-", "—", "-").Replace(g)
-	for _, p := range programs {
-		for _, pref := range []string{p.Code + "-", p.Title + "-", p.Code, p.Title} {
-			if strings.HasPrefix(g, pref) {
-				g = strings.TrimLeft(strings.TrimPrefix(g, pref), "-")
-				break
-			}
+	if code == "" {
+		return ""
+	}
+	digits := strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
 		}
+		return -1
+	}, raw)
+	if len(digits) != 3 || digits[0] == '0' {
+		return ""
 	}
-	if isDigits(g) {
-		return canonGroup(code, g)
+	if digits[1] < '1' || digits[1] > '6' {
+		return ""
 	}
-	return g
+	return canonGroup(code, digits)
+}
+
+func CourseOfGroup(g string) int {
+	i := strings.LastIndexByte(g, '-')
+	if i < 0 || len(g)-i != 4 {
+		return 0
+	}
+	return int(g[i+2] - '0')
 }
 
 func prettyGroup(g string) string {
@@ -121,22 +128,16 @@ func prettyGroup(g string) string {
 	return g
 }
 
-// ---------------------------------------------------------------- преподаватели
-
-type Teacher struct {
-	ID      string
-	Name    string
-	Subject string
-}
+type Teacher struct{ ID, Name, Subject string }
 
 func (t Teacher) Password() string { return "FCS" + t.ID }
 
 var teachers = []Teacher{
-	{"00001", "Преподователь_тест_1", "Математический анализ"},
-	{"00002", "Преподователь_тест_2", "Основы программирования"},
-	{"00003", "Преподователь_тест_3", "Дискретная математика"},
-	{"00004", "Преподователь_тест_4", "Оптика и механика"},
-	{"00005", "Преподователь_тест_5", "История"},
+	{"00001", "Преподаватель_тест_1", "Математический анализ"},
+	{"00002", "Преподаватель_тест_2", "Основы программирования"},
+	{"00003", "Преподаватель_тест_3", "Дискретная математика"},
+	{"00004", "Преподаватель_тест_4", "Оптика и механика"},
+	{"00005", "Преподаватель_тест_5", "История"},
 }
 
 var teacherByPassword = func() map[string]Teacher {
@@ -164,8 +165,6 @@ func subjects() []string {
 	return out
 }
 
-// ---------------------------------------------------------------- пароль старосты
-
 type HeadmanPass struct {
 	Program string
 	Course  int
@@ -173,7 +172,6 @@ type HeadmanPass struct {
 	Deputy  bool
 }
 
-// ISIT4211 = ISIT | 4 — номер группы | 2 — курс | 1 — подгруппа | 1 — староста (2 — зам).
 func parseHeadmanPassword(raw string) (HeadmanPass, bool) {
 	s := strings.ToUpper(strings.TrimSpace(raw))
 	s = strings.NewReplacer(" ", "", "-", "", "_", "").Replace(s)
@@ -183,14 +181,17 @@ func parseHeadmanPassword(raw string) (HeadmanPass, bool) {
 				continue
 			}
 			rest := s[len(pref):]
-			if len(rest) != 4 || !isDigits(rest) {
-				return HeadmanPass{}, false
-			}
-			if rest[3] != '1' && rest[3] != '2' {
+			if len(rest) != 4 || !isDigits(rest) || rest[0] == '0' {
 				return HeadmanPass{}, false
 			}
 			course := int(rest[1] - '0')
 			if course < 1 || course > 6 {
+				return HeadmanPass{}, false
+			}
+			if rest[2] != '1' && rest[2] != '2' {
+				return HeadmanPass{}, false
+			}
+			if rest[3] != '1' && rest[3] != '2' {
 				return HeadmanPass{}, false
 			}
 			return HeadmanPass{
@@ -204,13 +205,11 @@ func parseHeadmanPassword(raw string) (HeadmanPass, bool) {
 	return HeadmanPass{}, false
 }
 
-// ---------------------------------------------------------------- модели
-
 type Student struct {
 	Faculty string `json:"faculty"`
-	Program string `json:"program"` // код: ISIT
+	Program string `json:"program"`
 	Course  int    `json:"course"`
-	Group   string `json:"group"` // ISIT-421
+	Group   string `json:"group"`
 }
 
 func (s Student) String() string {
@@ -225,22 +224,34 @@ type User struct {
 	TeacherID string  `json:"teacher_id,omitempty"`
 	Student   Student `json:"student,omitempty"`
 	Done      []int   `json:"done,omitempty"`
+	Blocked   bool    `json:"blocked,omitempty"`
 }
 
 func (u User) CanPublish() bool { return u.Role == RoleTeacher || u.Role == RoleHeadman }
+func (u User) IsLearner() bool  { return u.Role == RoleStudent || u.Role == RoleHeadman }
+
+type Attachment struct {
+	FileID string `json:"file_id"`
+	Kind   string `json:"kind"`
+	Name   string `json:"name,omitempty"`
+}
 
 type Homework struct {
-	ID           int       `json:"id"`
-	TeacherID    string    `json:"teacher_id,omitempty"`
-	AuthorChatID int64     `json:"author_chat_id,omitempty"`
-	Subject      string    `json:"subject"`
-	Text         string    `json:"text"`
-	Faculty      string    `json:"faculty,omitempty"`
-	Program      string    `json:"program,omitempty"`
-	Course       int       `json:"course,omitempty"`
-	Group        string    `json:"group,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID           int          `json:"id"`
+	TeacherID    string       `json:"teacher_id,omitempty"`
+	AuthorChatID int64        `json:"author_chat_id,omitempty"`
+	Subject      string       `json:"subject"`
+	Text         string       `json:"text"`
+	Faculty      string       `json:"faculty,omitempty"`
+	Program      string       `json:"program,omitempty"`
+	Course       int          `json:"course,omitempty"`
+	Group        string       `json:"group,omitempty"`
+	DueAt        time.Time    `json:"due_at,omitempty"`
+	Attachments  []Attachment `json:"attachments,omitempty"`
+	Reminded24   bool         `json:"reminded_24,omitempty"`
+	Reminded2h   bool         `json:"reminded_2h,omitempty"`
+	CreatedAt    time.Time    `json:"created_at"`
+	UpdatedAt    time.Time    `json:"updated_at"`
 }
 
 func (h Homework) Audience() string {
@@ -254,20 +265,17 @@ func (h Homework) Audience() string {
 	if h.Course != 0 {
 		p = append(p, fmt.Sprintf("%d курс", h.Course))
 	}
-	if h.Group != "" {
-		p = append(p, prettyGroup(h.Group))
-	}
-	if len(p) == 0 {
-		return "все студенты"
-	}
 	switch {
 	case h.Group != "":
+		p = append(p, prettyGroup(h.Group))
 	case h.Course != 0:
 		p = append(p, "все группы")
 	case h.Program != "":
 		p = append(p, "все курсы")
-	default:
+	case h.Faculty != "":
 		p = append(p, "все направления")
+	default:
+		return "все студенты"
 	}
 	return strings.Join(p, " · ")
 }
@@ -288,19 +296,110 @@ func (h Homework) Matches(s Student) bool {
 	return true
 }
 
-// ---------------------------------------------------------------- хранилище
+func CanManage(u User, h Homework) bool {
+	if !u.CanPublish() {
+		return false
+	}
+	if h.AuthorChatID != 0 {
+		return h.AuthorChatID == u.ChatID
+	}
+	return u.Role == RoleTeacher && h.TeacherID == u.TeacherID
+}
+
+func hasID(ids []int, id int) bool {
+	for _, v := range ids {
+		if v == id {
+			return true
+		}
+	}
+	return false
+}
+
+func removeID(ids []int, id int) []int {
+	for i, v := range ids {
+		if v == id {
+			return append(ids[:i], ids[i+1:]...)
+		}
+	}
+	return ids
+}
+
+var (
+	plusRe = regexp.MustCompile(`^\+\s*(\d{1,2})\s*[дd]?$`)
+	dateRe = regexp.MustCompile(`^(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?(?:\s+(\d{1,2}):(\d{2}))?$`)
+)
+
+func parseDue(raw string, now time.Time, loc *time.Location) (time.Time, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return time.Time{}, false
+	}
+	now = now.In(loc)
+	eod := func(t time.Time) time.Time {
+		return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 0, 0, loc)
+	}
+	switch s {
+	case "сегодня":
+		return eod(now), true
+	case "завтра":
+		return eod(now.AddDate(0, 0, 1)), true
+	case "послезавтра":
+		return eod(now.AddDate(0, 0, 2)), true
+	}
+	if m := plusRe.FindStringSubmatch(s); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		if n < 1 || n > 60 {
+			return time.Time{}, false
+		}
+		return eod(now.AddDate(0, 0, n)), true
+	}
+	m := dateRe.FindStringSubmatch(s)
+	if m == nil {
+		return time.Time{}, false
+	}
+	day, _ := strconv.Atoi(m[1])
+	mon, _ := strconv.Atoi(m[2])
+	year := now.Year()
+	if m[3] != "" {
+		year, _ = strconv.Atoi(m[3])
+	}
+	hh, mm := 23, 59
+	if m[4] != "" {
+		hh, _ = strconv.Atoi(m[4])
+		mm, _ = strconv.Atoi(m[5])
+	}
+	if mon < 1 || mon > 12 || day < 1 || day > 31 || hh > 23 || mm > 59 {
+		return time.Time{}, false
+	}
+	t := time.Date(year, time.Month(mon), day, hh, mm, 0, 0, loc)
+	if t.Day() != day || int(t.Month()) != mon {
+		return time.Time{}, false
+	}
+	if !t.After(now) {
+		if m[3] == "" && m[4] == "" {
+			t = t.AddDate(1, 0, 0)
+		} else {
+			return time.Time{}, false
+		}
+	}
+	return t, true
+}
+
+const schemaVersion = 2
 
 type Store struct {
-	mu   sync.RWMutex
-	path string
-
-	Users  map[int64]*User   `json:"users"`
-	HW     map[int]*Homework `json:"hw"`
-	NextID int               `json:"next_id"`
+	mu            sync.RWMutex
+	path          string
+	SchemaVersion int               `json:"schema_version"`
+	Users         map[int64]*User   `json:"users"`
+	HW            map[int]*Homework `json:"hw"`
+	NextID        int               `json:"next_id"`
 }
 
 func LoadStore(path string) *Store {
-	s := &Store{path: path, Users: map[int64]*User{}, HW: map[int]*Homework{}, NextID: 1}
+	s := &Store{path: path, SchemaVersion: schemaVersion,
+		Users: map[int64]*User{}, HW: map[int]*Homework{}, NextID: 1}
 	if path == "" {
 		log.Println("хранилище: только память")
 		return s
@@ -326,11 +425,11 @@ func LoadStore(path string) *Store {
 		s.NextID = 1
 	}
 	s.migrate()
+	s.SchemaVersion = schemaVersion
 	log.Printf("хранилище: %d пользователей, %d заданий", len(s.Users), len(s.HW))
 	return s
 }
 
-// migrate приводит старые профили/ДЗ к кодам направлений и канону групп.
 func (s *Store) migrate() {
 	for _, u := range s.Users {
 		if code, ok := normalizeProgram(u.Student.Program); ok {
@@ -341,6 +440,13 @@ func (s *Store) migrate() {
 		if u.Student.Program != "" {
 			u.Student.Group = normalizeGroup(u.Student.Program, u.Student.Group)
 		}
+		var alive []int
+		for _, id := range u.Done {
+			if _, ok := s.HW[id]; ok {
+				alive = append(alive, id)
+			}
+		}
+		u.Done = alive
 	}
 	for _, h := range s.HW {
 		if code, ok := normalizeProgram(h.Program); ok {
@@ -358,17 +464,32 @@ func (s *Store) saveLocked() {
 	if s.path == "" {
 		return
 	}
-	data, err := json.MarshalIndent(s, "", " ")
+	data, err := json.Marshal(s)
 	if err != nil {
 		log.Printf("сериализация: %v", err)
 		return
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
 		log.Printf("запись: %v", err)
 		return
 	}
-	if err := os.Rename(tmp, s.path); err != nil {
+	if _, err = f.Write(data); err != nil {
+		f.Close()
+		log.Printf("запись: %v", err)
+		return
+	}
+	if err = f.Sync(); err != nil {
+		f.Close()
+		log.Printf("fsync: %v", err)
+		return
+	}
+	if err = f.Close(); err != nil {
+		log.Printf("close: %v", err)
+		return
+	}
+	if err = os.Rename(tmp, s.path); err != nil {
 		log.Printf("rename: %v", err)
 	}
 }
@@ -397,37 +518,57 @@ func (s *Store) DropUser(chatID int64) {
 	s.saveLocked()
 }
 
+func (s *Store) MarkBlocked(chatID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u, ok := s.Users[chatID]; ok && !u.Blocked {
+		u.Blocked = true
+		s.saveLocked()
+	}
+}
+
 func (s *Store) AddHW(h Homework) Homework {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now()
 	h.ID, s.NextID = s.NextID, s.NextID+1
-	h.CreatedAt, h.UpdatedAt = time.Now(), time.Now()
+	h.CreatedAt, h.UpdatedAt = now, now
 	s.HW[h.ID] = &h
 	s.saveLocked()
 	return h
 }
 
-func (s *Store) EditText(id int, text string) bool {
+func (s *Store) EditTextBy(u User, id int, text string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	h, ok := s.HW[id]
 	if !ok {
-		return false
+		return errors.New("задание уже удалено")
+	}
+	if !CanManage(u, *h) {
+		return errors.New("нет прав на изменение")
 	}
 	h.Text, h.UpdatedAt = text, time.Now()
 	s.saveLocked()
-	return true
+	return nil
 }
 
-func (s *Store) DeleteHW(id int) bool {
+func (s *Store) DeleteHWBy(u User, id int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.HW[id]; !ok {
-		return false
+	h, ok := s.HW[id]
+	if !ok {
+		return errors.New("задание уже удалено")
+	}
+	if !CanManage(u, *h) {
+		return errors.New("нет прав на удаление")
 	}
 	delete(s.HW, id)
+	for _, usr := range s.Users {
+		usr.Done = removeID(usr.Done, id)
+	}
 	s.saveLocked()
-	return true
+	return nil
 }
 
 func (s *Store) HWByID(id int) (Homework, bool) {
@@ -481,55 +622,100 @@ func (s *Store) HWForStudent(st Student) []Homework {
 	return sortHW(out)
 }
 
-func (s *Store) ToggleDone(chatID int64, hwID int) []int {
+func (s *Store) ToggleDone(chatID int64, hwID int) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, ok := s.Users[chatID]
 	if !ok {
-		return nil
+		return false, errors.New("сначала зарегистрируйся: /start")
 	}
-	idx := -1
-	for i, id := range u.Done {
-		if id == hwID {
-			idx = i
-			break
-		}
+	if !u.IsLearner() {
+		return false, errors.New("отмечать сдачу могут только студенты")
 	}
-	if idx >= 0 {
-		u.Done = append(u.Done[:idx], u.Done[idx+1:]...)
-	} else {
-		u.Done = append(u.Done, hwID)
+	h, ok := s.HW[hwID]
+	if !ok {
+		return false, errors.New("задание удалено")
 	}
+	if !h.Matches(u.Student) {
+		return false, errors.New("задание не для твоей группы")
+	}
+	if hasID(u.Done, hwID) {
+		u.Done = removeID(u.Done, hwID)
+		s.saveLocked()
+		return false, nil
+	}
+	u.Done = append(u.Done, hwID)
 	s.saveLocked()
-	out := make([]int, len(u.Done))
-	copy(out, u.Done)
-	return out
+	return true, nil
 }
 
-// DoneStats — сколько студентов из аудитории задания отметили его выполненным.
 func (s *Store) DoneStats(h Homework) (int, int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	done, total := 0, 0
 	for _, u := range s.Users {
-		if u.Role != RoleStudent && u.Role != RoleHeadman {
-			continue
-		}
-		if !h.Matches(u.Student) {
+		if !u.IsLearner() || !h.Matches(u.Student) {
 			continue
 		}
 		total++
-		for _, id := range u.Done {
-			if id == h.ID {
-				done++
-				break
-			}
+		if hasID(u.Done, h.ID) {
+			done++
 		}
 	}
 	return done, total
 }
 
-// ---------------------------------------------------------------- сессии
+func (s *Store) Audience(h Homework, exclude int64) []int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []int64
+	for id, u := range s.Users {
+		if id == exclude || u.Blocked || !u.IsLearner() || !h.Matches(u.Student) {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+type ReminderJob struct {
+	ChatID int64
+	HW     Homework
+	Kind   string
+}
+
+func (s *Store) ClaimReminders(now time.Time) []ReminderJob {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var jobs []ReminderJob
+	changed := false
+	for _, h := range s.HW {
+		if h.DueAt.IsZero() || !now.Before(h.DueAt) {
+			continue
+		}
+		left := h.DueAt.Sub(now)
+		kind := ""
+		switch {
+		case left <= 2*time.Hour && !h.Reminded2h:
+			kind, h.Reminded2h, h.Reminded24 = "2h", true, true
+		case left <= 24*time.Hour && !h.Reminded24:
+			kind, h.Reminded24 = "24h", true
+		default:
+			continue
+		}
+		changed = true
+		for _, u := range s.Users {
+			if u.Blocked || !u.IsLearner() || !h.Matches(u.Student) || hasID(u.Done, h.ID) {
+				continue
+			}
+			jobs = append(jobs, ReminderJob{ChatID: u.ChatID, HW: *h, Kind: kind})
+		}
+	}
+	if changed {
+		s.saveLocked()
+	}
+	return jobs
+}
 
 const (
 	stepNone        = ""
@@ -544,8 +730,12 @@ const (
 	stepHWCourse    = "hw_course"
 	stepHWGroup     = "hw_group"
 	stepHWText      = "hw_text"
+	stepHWDue       = "hw_due"
+	stepHWFiles     = "hw_files"
 	stepHWEdit      = "hw_edit"
 )
+
+const sessionTTL = 30 * time.Minute
 
 type Session struct {
 	Step  string
@@ -555,27 +745,59 @@ type Session struct {
 	Fix   bool
 }
 
-type Sessions struct {
-	mu sync.Mutex
-	m  map[int64]Session
+type sessionEntry struct {
+	s  Session
+	at time.Time
 }
 
-func NewSessions() *Sessions { return &Sessions{m: map[int64]Session{}} }
+type Sessions struct {
+	mu sync.Mutex
+	m  map[int64]sessionEntry
+}
+
+func NewSessions() *Sessions { return &Sessions{m: map[int64]sessionEntry{}} }
 
 func (s *Sessions) Get(id int64) Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.m[id]
+	e, ok := s.m[id]
+	if !ok {
+		return Session{}
+	}
+	if time.Since(e.at) > sessionTTL {
+		delete(s.m, id)
+		return Session{}
+	}
+	return e.s
 }
 
 func (s *Sessions) Set(id int64, v Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.m[id] = v
+	s.m[id] = sessionEntry{s: v, at: time.Now()}
 }
 
 func (s *Sessions) Clear(id int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.m, id)
+}
+
+func (s *Sessions) GCLoop(ctx context.Context) {
+	t := time.NewTicker(5 * time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.mu.Lock()
+			for id, e := range s.m {
+				if time.Since(e.at) > sessionTTL {
+					delete(s.m, id)
+				}
+			}
+			s.mu.Unlock()
+		}
+	}
 }
