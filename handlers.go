@@ -124,11 +124,11 @@ func (a *app) sendFile(ctx context.Context, b *bot.Bot, chatID int64, h Homework
 	var err error
 	if at.Kind == "photo" {
 		_, err = b.SendPhoto(ctx, &bot.SendPhotoParams{
-			ChatID: chatID, Photo: models.InputFileString{Data: at.FileID}, Caption: caption,
+			ChatID: chatID, Photo: &models.InputFileString{Data: at.FileID}, Caption: caption,
 		})
 	} else {
 		_, err = b.SendDocument(ctx, &bot.SendDocumentParams{
-			ChatID: chatID, Document: models.InputFileString{Data: at.FileID}, Caption: caption,
+			ChatID: chatID, Document: &models.InputFileString{Data: at.FileID}, Caption: caption,
 		})
 	}
 	if err != nil {
